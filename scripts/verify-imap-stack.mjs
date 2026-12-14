@@ -1,0 +1,239 @@
+// End-to-end verification for OpenInbox IMAP Edition (SQLite + FTS5 + LocalBlobStore + API + Two-way Sync Queue).
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createServer } from '../dist/server/index.js';
+
+const tmpDir = mkdtempSync(join(tmpdir(), 'openinbox-imap-test-'));
+process.env.DATA_DIR = tmpDir;
+process.env.SELF_HOSTED = '1';
+process.env.STATIC_DIR = join(process.cwd(), 'dist/client');
+
+const srv = await createServer();
+let cookies = new Map();
+
+function applySetCookies(res) {
+  const list = res.headers.getSetCookie ? res.headers.getSetCookie() : [];
+  for (const header of list) {
+    const [pair] = header.split(';');
+    const eq = pair.indexOf('=');
+    if (eq > 0) {
+      const k = pair.slice(0, eq).trim();
+      const v = pair.slice(eq + 1).trim();
+      if (v) cookies.set(k, v);
+      else cookies.delete(k);
+    }
+  }
+}
+
+async function req(path, opts = {}) {
+  const headers = new Headers(opts.headers || {});
+  if (cookies.size) {
+    headers.set('cookie', [...cookies.entries()].map(([k, v]) => `${k}=${v}`).join('; '));
+  }
+  if (opts.method && !['GET', 'HEAD', 'OPTIONS'].includes(opts.method)) {
+    headers.set('origin', 'http://localhost:3000');
+    const csrf = cookies.get('oi_csrf');
+    if (csrf) headers.set('x-csrf-token', csrf);
+    if (opts.body && !headers.has('content-type')) headers.set('content-type', 'application/json');
+  }
+  const request = new Request(`http://localhost:3000${path}`, { ...opts, headers });
+  const res = await srv.root.fetch(request);
+  applySetCookies(res);
+  return res;
+}
+
+try {
+  // 1. Health & SPA root
+  const healthRes = await req('/api/health');
+  assert.equal(healthRes.status, 200);
+  const health = await healthRes.json();
+  assert.equal(health.ok, true);
+
+  const indexRes = await req('/');
+  assert.equal(indexRes.status, 200);
+  const html = await indexRes.text();
+  assert.ok(html.includes('<div id="root">'), 'SPA index.html should be served at /');
+
+  // 2. Session & self-hosted setup status
+  const sessRes = await req('/api/auth/session');
+  assert.equal(sessRes.status, 200);
+  const sess = await sessRes.json();
+  assert.equal(sess.setupComplete, false);
+  assert.equal(sess.selfHosted, true);
+  assert.equal(sess.storageMode, 'r2');
+  assert.ok(cookies.get('oi_csrf'), 'CSRF cookie must be issued');
+
+  const statusRes = await req('/api/setup/status');
+  assert.equal(statusRes.status, 200);
+  const status = await statusRes.json();
+  assert.equal(status.mode, 'self-hosted');
+  assert.equal(status.checks.database.ok, true);
+  assert.equal(status.checks.encryptionKey.ok, true);
+
+  // 3. Claim self-hosted instance (no Cloudflare token!)
+  const claimRes = await req('/api/setup/claim-local', {
+    method: 'POST',
+    body: JSON.stringify({
+      instanceName: 'My Personal Inbox',
+      displayName: 'Alex Rivera',
+      email: 'alex@example.com',
+      password: 'SuperSecurePassword123!',
+    }),
+  });
+  assert.equal(claimRes.status, 200, `claim-local failed: ${claimRes.status}`);
+  assert.ok(cookies.get('oi_session'), 'Session cookie should be set after claim');
+
+  // 4. Verify presets
+  const presetsRes = await req('/api/imap/presets');
+  assert.equal(presetsRes.status, 200);
+  const { presets } = await presetsRes.json();
+  const ids = presets.map((p) => p.id);
+  for (const id of ['icloud', 'yahoo', 'aol', 'gmail', 'fastmail', 'custom']) {
+    assert.ok(ids.includes(id), `Missing preset: ${id}`);
+  }
+
+  // 5. Connect iCloud + Yahoo + AOL accounts (skipVerify for offline test)
+  const addAccount = async (payload) => {
+    const r = await req('/api/imap/accounts', { method: 'POST', body: JSON.stringify({ ...payload, skipVerify: true, syncEnabled: false }) });
+    assert.equal(r.status, 201, `addAccount failed: ${await r.clone().text()}`);
+    return r.json();
+  };
+
+  const icloud = await addAccount({
+    providerPreset: 'icloud',
+    email: 'alex@icloud.com',
+    displayName: 'Alex iCloud',
+    imapHost: 'imap.mail.me.com',
+    imapPort: 993,
+    imapSecure: true,
+    smtpHost: 'smtp.mail.me.com',
+    smtpPort: 587,
+    smtpSecurity: 'starttls',
+    password: 'icloud-app-secret-password',
+  });
+  const yahoo = await addAccount({
+    providerPreset: 'yahoo',
+    email: 'alex@yahoo.com',
+    displayName: 'Alex Yahoo',
+    imapHost: 'imap.mail.yahoo.com',
+    imapPort: 993,
+    imapSecure: true,
+    smtpHost: 'smtp.mail.yahoo.com',
+    smtpPort: 465,
+    smtpSecurity: 'tls',
+    password: 'yahoo-app-secret-password',
+  });
+  const aol = await addAccount({
+    providerPreset: 'aol',
+    email: 'alex@aol.com',
+    displayName: 'Alex AOL',
+    imapHost: 'imap.aol.com',
+    imapPort: 993,
+    imapSecure: true,
+    smtpHost: 'smtp.aol.com',
+    smtpPort: 465,
+    smtpSecurity: 'tls',
+    password: 'aol-app-secret-password',
+  });
+
+  // Verify app passwords are encrypted at rest in SQLite
+  const rawDbText = readFileSync(join(tmpDir, 'openinbox.db'), 'latin1');
+  assert.ok(!rawDbText.includes('icloud-app-secret-password'), 'Plaintext iCloud password must NOT be stored in SQLite');
+  assert.ok(!rawDbText.includes('yahoo-app-secret-password'), 'Plaintext Yahoo password must NOT be stored in SQLite');
+
+  const boxesRes = await req('/api/mailboxes');
+  assert.equal(boxesRes.status, 200);
+  const boxes = await boxesRes.json();
+  assert.equal(boxes.length, 3, 'All 3 IMAP mailboxes should appear in OpenInbox');
+
+  // 6. Simulate synced IMAP message + verify Unified Inbox, FTS5 Search, and Two-Way Outbox
+  const rawEml = [
+    'From: Apple Billing <billing@apple.com>',
+    'To: Alex iCloud <alex@icloud.com>',
+    'Subject: Your iCloud+ Storage Receipt',
+    'Date: Mon, 14 Dec 2026 12:00:00 +0000',
+    'Message-ID: <receipt-999@apple.com>',
+    'MIME-Version: 1.0',
+    'Content-Type: text/plain; charset="utf-8"',
+    '',
+    'Thank you for renewing your iCloud+ 2TB storage plan. Invoice #INV-4242.',
+  ].join('\r\n');
+
+  // Import via OpenInbox's own /api/mailboxes/:id/import endpoint AND test imap_messages outbox linkage
+  const importRes = await req(`/api/mailboxes/${icloud.mailboxId}/import?folder=inbox`, {
+    method: 'POST',
+    headers: { 'content-type': 'message/rfc822' },
+    body: rawEml,
+  });
+  assert.equal(importRes.status, 200, `Import failed: ${await importRes.clone().text()}`);
+  const imported = await importRes.json();
+  assert.equal(imported.status, 'delivered');
+
+  // Attach an imap_messages UID row and enable sync_enabled + sync_two_way to test outbox enqueueing
+  await srv.env.DB.prepare('UPDATE imap_accounts SET sync_enabled = 1, sync_two_way = 1 WHERE id = ?').bind(icloud.id).run();
+  await srv.env.DB.prepare(
+    'INSERT INTO imap_messages (message_id, account_id, remote_path, uid, uid_validity, flags) VALUES (?, ?, ?, ?, ?, ?)',
+  )
+    .bind(imported.messageId, icloud.id, 'INBOX', 101, 555, '[]')
+    .run();
+
+  // Check Unified Inbox lists the thread
+  const unifiedRes = await req('/api/threads?mailbox=all&view=inbox');
+  assert.equal(unifiedRes.status, 200);
+  const { threads } = await unifiedRes.json();
+  assert.equal(threads.length, 1);
+  assert.equal(threads[0].subject, 'Your iCloud+ Storage Receipt');
+
+  // Check SQLite FTS5 search finds "INV-4242"
+  const searchRes = await req('/api/search?mailbox=all&q=INV-4242');
+  assert.equal(searchRes.status, 200);
+  const searchHits = await searchRes.json();
+  assert.equal(searchHits.threads.length, 1, 'FTS5 search must match synced message body');
+
+  // Perform two-way actions: star + archive -> verify outbox jobs queued
+  const starRes = await req('/api/threads/actions', {
+    method: 'POST',
+    body: JSON.stringify({ threadIds: [threads[0].id], action: 'star' }),
+  });
+  assert.equal(starRes.status, 200);
+
+  const archiveRes = await req('/api/threads/actions', {
+    method: 'POST',
+    body: JSON.stringify({ threadIds: [threads[0].id], action: 'archive' }),
+  });
+  assert.equal(archiveRes.status, 200);
+
+  const outbox = await srv.env.DB.prepare('SELECT action, payload FROM imap_sync_queue WHERE account_id = ? ORDER BY id').bind(icloud.id).all();
+  const actions = outbox.results.map((r) => r.action);
+  assert.deepEqual(actions, ['star', 'move'], 'Star and archive should enqueue two-way IMAP sync jobs');
+
+  // Test draft upload stored on local filesystem (/data/blobs)
+  const uploadRes = await req('/api/uploads', {
+    method: 'POST',
+    headers: { 'content-type': 'text/plain', 'x-filename': 'hello.txt' },
+    body: 'Attachment test payload',
+  });
+  assert.equal(uploadRes.status, 200, `Upload failed: ${await uploadRes.clone().text()}`);
+  const uploaded = await uploadRes.json();
+  assert.equal(uploaded.filename, 'hello.txt');
+
+  // Clean up test accounts via API
+  for (const acc of [icloud, yahoo, aol]) {
+    const delRes = await req(`/api/imap/accounts/${acc.id}`, { method: 'DELETE' });
+    assert.equal(delRes.status, 200);
+  }
+
+  console.log('ALL E2E CHECKS PASSED:', {
+    health: health.ok,
+    presets: ids.length,
+    accountsTested: 3,
+    fts5Search: true,
+    twoWayQueue: actions,
+    localUploads: true,
+  });
+} finally {
+  await srv.shutdown();
+  rmSync(tmpDir, { recursive: true, force: true });
+}

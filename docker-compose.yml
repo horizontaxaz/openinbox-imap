@@ -1,0 +1,30 @@
+# OpenInbox IMAP Edition — Dockhand-ready Docker Compose stack
+# Works as a Dockhand Git Stack (point Dockhand at your repo) or Internal Stack.
+# Single container: React UI + Hono API + SQLite (FTS5 + WAL) + ImapFlow + Nodemailer.
+
+services:
+  openinbox:
+    build: .
+    image: openinbox-imap:latest
+    container_name: openinbox-imap
+    restart: unless-stopped
+    ports:
+      - "${OPENINBOX_PORT:-3000}:3000"
+    environment:
+      # Optional: provide a 32+ char secret in Dockhand's encrypted Environment Variables.
+      # If left blank, OpenInbox auto-generates and persists a key in /data/.encryption_key.
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:-}
+      DATA_DIR: /data
+      SELF_HOSTED: "1"
+      PORT: "3000"
+    volumes:
+      - openinbox_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  openinbox_data:
