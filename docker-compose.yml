@@ -1,11 +1,10 @@
 # OpenInbox IMAP Edition — Dockhand-ready Docker Compose stack
-# Works as a Dockhand Git Stack (point Dockhand at your repo) or Internal Stack.
+# Works as a Dockhand Internal Stack (paste YAML directly) or Dockhand Git Stack.
 # Single container: React UI + Hono API + SQLite (FTS5 + WAL) + ImapFlow + Nodemailer.
 
 services:
   openinbox:
-    build: .
-    image: openinbox-imap:latest
+    image: ghcr.io/horizontaxaz/openinbox-imap:latest
     container_name: openinbox-imap
     restart: unless-stopped
     ports:
