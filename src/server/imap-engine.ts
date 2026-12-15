@@ -295,7 +295,7 @@ export class ImapSyncManager {
         remotePath,
       );
 
-      let lastUid = state && state.uid_validity === uidValidity ? state.last_uid : 0;
+      const lastUid = state && state.uid_validity === uidValidity ? state.last_uid : 0;
       let uidsToFetch: number[] = [];
 
       if (lastUid === 0) {
