@@ -38,6 +38,7 @@ export interface ImapAccount {
   lastError: string | null;
   folderMap: { inbox: string; sent?: string; drafts?: string; archive?: string; spam?: string; trash?: string };
   messageCount: number;
+  members: { userId: number; name: string; email: string; canSend: boolean }[];
   createdAt: number;
 }
 

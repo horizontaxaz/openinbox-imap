@@ -12,22 +12,24 @@ import { MailFlowPage } from './MailFlowPage';
 import { ActivityPage } from './ActivityPage';
 import { AdminSettingsPage } from './AdminSettingsPage';
 
-const items = [
-  { to: '/admin', label: 'Overview', Icon: LayoutGrid, end: true },
-  { to: '/admin/inboxes', label: 'Inboxes', Icon: Inbox },
+const allItems = [
+  { to: '/admin', label: 'Overview', Icon: LayoutGrid, end: true, cloudflareOnly: true },
   { to: '/admin/users', label: 'Users', Icon: UsersRound },
-  { to: '/admin/domains', label: 'Domains', Icon: Globe },
-  { to: '/admin/integrations', label: 'Integrations', Icon: Plug },
-  { to: '/admin/mailflow', label: 'Mail flow', Icon: Waypoints },
+  { to: '/admin/inboxes', label: 'Inboxes', Icon: Inbox },
+  { to: '/admin/domains', label: 'Domains', Icon: Globe, cloudflareOnly: true },
+  { to: '/admin/integrations', label: 'Integrations', Icon: Plug, cloudflareOnly: true },
+  { to: '/admin/mailflow', label: 'Mail flow', Icon: Waypoints, cloudflareOnly: true },
   { to: '/admin/activity', label: 'Activity', Icon: Activity },
   { to: '/admin/settings', label: 'Settings', Icon: Settings },
 ];
 
 function AdminLayout() {
   const { data: session } = useSession();
+  const selfHosted = !!session?.selfHosted;
+  const items = selfHosted ? allItems.filter((i) => !i.cloudflareOnly) : allItems;
   // Problem counts for the Mail flow badge and the status card.
   const { data: o } = useOverview();
-  const problems = o ? o.problems.unparsed + o.problems.failed + o.problems.domainErrors + o.problems.providerErrors : 0;
+  const problems = o ? o.problems.unparsed + o.problems.failed + (selfHosted ? 0 : o.problems.domainErrors + o.problems.providerErrors) : 0;
   return (
     <div className="flex h-full min-h-0 flex-col md:flex-row">
       <aside className="flex shrink-0 flex-col border-b border-border md:w-[232px] md:border-r md:border-b-0">
@@ -73,10 +75,12 @@ function AdminLayout() {
 }
 
 export default function AdminRoutes() {
+  const { data: session } = useSession();
+  const selfHosted = !!session?.selfHosted;
   return (
     <Routes>
       <Route element={<AdminLayout />}>
-        <Route index element={<OverviewPage />} />
+        <Route index element={selfHosted ? <Navigate to="/admin/users" replace /> : <OverviewPage />} />
         <Route path="inboxes" element={<InboxesPage />} />
         <Route path="inboxes/:id" element={<InboxDetailPage />} />
         <Route path="users" element={<UsersPage />} />
@@ -86,7 +90,7 @@ export default function AdminRoutes() {
         <Route path="mailflow" element={<MailFlowPage />} />
         <Route path="activity" element={<ActivityPage />} />
         <Route path="settings" element={<AdminSettingsPage />} />
-        <Route path="*" element={<Navigate to="/admin" replace />} />
+        <Route path="*" element={<Navigate to={selfHosted ? '/admin/users' : '/admin'} replace />} />
       </Route>
     </Routes>
   );

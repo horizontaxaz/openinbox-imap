@@ -3,7 +3,7 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import type { AppBindings } from '../types';
 import { body, intParam } from '../lib/validate';
-import { currentUser } from '../auth/middleware';
+import { currentUser, requireAdmin } from '../auth/middleware';
 import { HttpError } from '../lib/errors';
 import { IMAP_PRESET_LIST, IMAP_PRESETS, type ImapPresetId } from '../../shared/imap-presets';
 import {
@@ -63,10 +63,10 @@ imap.get('/presets', (c) => c.json({ presets: IMAP_PRESET_LIST }));
 
 imap.get('/accounts', async (c) => {
   const user = currentUser(c);
-  return c.json(await listImapAccounts(c.env.DB, user.id));
+  return c.json(await listImapAccounts(c.env.DB, user));
 });
 
-imap.post('/test', async (c) => {
+imap.post('/test', requireAdmin, async (c) => {
   const input = await body(c, imapTestSchema);
   const runtime = getImapRuntime();
   if (!runtime) throw new HttpError(503, 'imap_unavailable', 'IMAP engine is only available in the Node.js / Docker server.');
@@ -85,7 +85,7 @@ imap.post('/test', async (c) => {
   return c.json({ ok: true, ...result });
 });
 
-imap.post('/accounts', async (c) => {
+imap.post('/accounts', requireAdmin, async (c) => {
   const user = currentUser(c);
   const input = await body(c, imapCreateSchema);
   const preset: ImapPresetId = input.providerPreset && input.providerPreset in IMAP_PRESETS ? input.providerPreset : 'custom';
@@ -122,11 +122,11 @@ imap.post('/accounts', async (c) => {
   return c.json(account, 201);
 });
 
-imap.patch('/accounts/:id', async (c) => {
+imap.patch('/accounts/:id', requireAdmin, async (c) => {
   const user = currentUser(c);
   const id = intParam(c, 'id');
   const patch = await body(c, imapUpdateSchema);
-  const existing = await getImapAccount(c.env.DB, id, user.id);
+  const existing = await getImapAccount(c.env.DB, id, user);
 
   let folderMap: ImapFolderMap | undefined;
   const connChanged =
@@ -162,7 +162,7 @@ imap.patch('/accounts/:id', async (c) => {
   return c.json(updated);
 });
 
-imap.delete('/accounts/:id', async (c) => {
+imap.delete('/accounts/:id', requireAdmin, async (c) => {
   await removeImapAccount(c.env, currentUser(c), intParam(c, 'id'));
   return c.json({ ok: true });
 });
@@ -170,7 +170,7 @@ imap.delete('/accounts/:id', async (c) => {
 imap.post('/accounts/:id/sync', async (c) => {
   const user = currentUser(c);
   const id = intParam(c, 'id');
-  await getImapAccount(c.env.DB, id, user.id);
+  await getImapAccount(c.env.DB, id, user);
   const runtime = getImapRuntime();
   if (!runtime) throw new HttpError(503, 'imap_unavailable', 'IMAP engine is not running.');
   void runtime.syncAccount(id);
@@ -179,7 +179,7 @@ imap.post('/accounts/:id/sync', async (c) => {
 
 imap.post('/sync', async (c) => {
   const user = currentUser(c);
-  const accounts = await listImapAccounts(c.env.DB, user.id);
+  const accounts = await listImapAccounts(c.env.DB, user);
   const runtime = getImapRuntime();
   if (!runtime) throw new HttpError(503, 'imap_unavailable', 'IMAP engine is not running.');
   for (const a of accounts) {

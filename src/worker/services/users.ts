@@ -177,13 +177,16 @@ export interface CreateUserInput {
   email?: string; // login email when no new mailbox is created
   newMailbox?: { localPart: string; domainId: number } | null;
   mailboxIds?: number[];
+  mailboxAccess?: { mailboxId: number; canSend: boolean }[];
   password?: string;
+  mustChangePassword?: boolean;
 }
 
 export async function createUser(env: Env, actor: SessionUser, input: CreateUserInput, ip: string): Promise<{ id: number; email: string; password: string }> {
   if (input.role === 'admin' && actor.role !== 'owner' && actor.role !== 'admin') throw forbidden();
   const password = input.password || generatePassword();
   assertPassword(password);
+  const mustChange = input.mustChangePassword ?? !input.password;
   const userId = newId();
   const now = Date.now();
   const statements: D1PreparedStatement[] = [];
@@ -199,12 +202,16 @@ export async function createUser(env: Env, actor: SessionUser, input: CreateUser
     statements.push(...mb.statements, memberStatement(env.DB, mb.mailboxId, userId, true));
   }
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw badRequest('Enter a valid login email.');
-  for (const mailboxId of input.mailboxIds ?? []) statements.push(memberStatement(env.DB, mailboxId, userId, true));
+  if (input.mailboxAccess?.length) {
+    for (const m of input.mailboxAccess) statements.push(memberStatement(env.DB, m.mailboxId, userId, m.canSend));
+  } else {
+    for (const mailboxId of input.mailboxIds ?? []) statements.push(memberStatement(env.DB, mailboxId, userId, true));
+  }
   try {
     await env.DB.batch([
       env.DB.prepare(
-        'INSERT INTO users (id, email, name, password_hash, role, must_change_password, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)',
-      ).bind(userId, email, input.name.trim(), await hashPassword(password), input.role, now),
+        'INSERT INTO users (id, email, name, password_hash, role, must_change_password, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      ).bind(userId, email, input.name.trim(), await hashPassword(password), input.role, mustChange ? 1 : 0, now),
       ...statements,
       auditStmt(env.DB, { userId: actor.id, action: 'user.created', target: email, details: { role: input.role }, ip }),
     ]);

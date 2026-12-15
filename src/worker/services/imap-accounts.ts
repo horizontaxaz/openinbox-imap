@@ -48,6 +48,13 @@ export interface ImapAccountRow {
   updated_at: number;
 }
 
+export interface ImapAccountMember {
+  userId: number;
+  name: string;
+  email: string;
+  canSend: boolean;
+}
+
 export interface ImapAccountSummary {
   id: number;
   mailboxId: number;
@@ -70,6 +77,7 @@ export interface ImapAccountSummary {
   lastError: string | null;
   folderMap: ImapFolderMap;
   messageCount: number;
+  members: ImapAccountMember[];
   createdAt: number;
 }
 
@@ -127,7 +135,11 @@ export function getImapRuntime(): ImapRuntimeHooks | null {
   return runtimeHooks;
 }
 
-function toSummary(row: ImapAccountRow & { message_count?: number }): ImapAccountSummary {
+function isAdminUser(user: Pick<SessionUser, 'role'>): boolean {
+  return user.role === 'owner' || user.role === 'admin';
+}
+
+function toSummary(row: ImapAccountRow & { message_count?: number }, members: ImapAccountMember[] = []): ImapAccountSummary {
   return {
     id: row.id,
     mailboxId: row.mailbox_id,
@@ -150,31 +162,59 @@ function toSummary(row: ImapAccountRow & { message_count?: number }): ImapAccoun
     lastError: row.last_error,
     folderMap: parseJson<ImapFolderMap>(row.folder_map, { inbox: 'INBOX' }),
     messageCount: row.message_count ?? 0,
+    members,
     createdAt: row.created_at,
   };
 }
 
-export async function listImapAccounts(db: D1Database, userId: number): Promise<ImapAccountSummary[]> {
-  const rows = await all<ImapAccountRow & { message_count: number }>(
+export async function listImapAccounts(db: D1Database, user: Pick<SessionUser, 'id' | 'role'>): Promise<ImapAccountSummary[]> {
+  const rows = isAdminUser(user)
+    ? await all<ImapAccountRow & { message_count: number }>(
+        db,
+        `SELECT a.*, (SELECT COUNT(*) FROM messages m WHERE m.mailbox_id = a.mailbox_id) AS message_count
+           FROM imap_accounts a
+          ORDER BY a.created_at ASC`,
+      )
+    : await all<ImapAccountRow & { message_count: number }>(
+        db,
+        `SELECT a.*, (SELECT COUNT(*) FROM messages m WHERE m.mailbox_id = a.mailbox_id) AS message_count
+           FROM imap_accounts a
+           JOIN mailbox_members mm ON mm.mailbox_id = a.mailbox_id AND mm.user_id = ?
+          ORDER BY a.created_at ASC`,
+        user.id,
+      );
+  if (!rows.length) return [];
+  const mbIds = rows.map((r) => r.mailbox_id);
+  const memberRows = await all<{ mailbox_id: number; user_id: number; name: string; email: string; can_send: number }>(
     db,
-    `SELECT a.*, (SELECT COUNT(*) FROM messages m WHERE m.mailbox_id = a.mailbox_id) AS message_count
-       FROM imap_accounts a
-       JOIN mailbox_members mm ON mm.mailbox_id = a.mailbox_id AND mm.user_id = ?
-      ORDER BY a.created_at ASC`,
-    userId,
+    `SELECT mm.mailbox_id, mm.user_id, u.name, u.email, mm.can_send
+       FROM mailbox_members mm
+       JOIN users u ON u.id = mm.user_id
+      WHERE mm.mailbox_id IN (${placeholders(mbIds.length)})
+      ORDER BY u.name, u.email`,
+    ...mbIds,
   );
-  return rows.map(toSummary);
+  return rows.map((row) =>
+    toSummary(
+      row,
+      memberRows
+        .filter((m) => m.mailbox_id === row.mailbox_id)
+        .map((m) => ({ userId: m.user_id, name: m.name, email: m.email, canSend: !!m.can_send })),
+    ),
+  );
 }
 
-export async function getImapAccount(db: D1Database, accountId: number, userId: number): Promise<ImapAccountRow> {
-  const row = await first<ImapAccountRow>(
-    db,
-    `SELECT a.* FROM imap_accounts a
-       JOIN mailbox_members mm ON mm.mailbox_id = a.mailbox_id AND mm.user_id = ?
-      WHERE a.id = ?`,
-    userId,
-    accountId,
-  );
+export async function getImapAccount(db: D1Database, accountId: number, user: Pick<SessionUser, 'id' | 'role'>): Promise<ImapAccountRow> {
+  const row = isAdminUser(user)
+    ? await first<ImapAccountRow>(db, 'SELECT * FROM imap_accounts WHERE id = ?', accountId)
+    : await first<ImapAccountRow>(
+        db,
+        `SELECT a.* FROM imap_accounts a
+           JOIN mailbox_members mm ON mm.mailbox_id = a.mailbox_id AND mm.user_id = ?
+          WHERE a.id = ?`,
+        user.id,
+        accountId,
+      );
   if (!row) throw notFound('IMAP account not found.');
   return row;
 }
@@ -208,7 +248,7 @@ export async function ensureExternalDomain(db: D1Database, domainName: string): 
 
 export async function createImapAccount(
   env: Env,
-  user: Pick<SessionUser, 'id' | 'name'>,
+  user: Pick<SessionUser, 'id' | 'name' | 'role'>,
   input: CreateImapAccountInput,
   folderMap: ImapFolderMap = { inbox: 'INBOX' },
 ): Promise<ImapAccountSummary> {
@@ -277,18 +317,21 @@ export async function createImapAccount(
   }
 
   runtimeHooks?.reloadAccounts();
-  const row = await getImapAccount(env.DB, accountId, user.id);
+  const allAccounts = await listImapAccounts(env.DB, user);
+  const created = allAccounts.find((a) => a.id === accountId);
+  if (created) return created;
+  const row = await getImapAccount(env.DB, accountId, user);
   return toSummary(row);
 }
 
 export async function updateImapAccount(
   env: Env,
-  user: Pick<SessionUser, 'id'>,
+  user: Pick<SessionUser, 'id' | 'role'>,
   accountId: number,
   patch: UpdateImapAccountInput,
   folderMap?: ImapFolderMap,
 ): Promise<ImapAccountSummary> {
-  const existing = await getImapAccount(env.DB, accountId, user.id);
+  const existing = await getImapAccount(env.DB, accountId, user);
   const now = Date.now();
   const passwordEnc = patch.password ? await encrypt(env, patch.password) : existing.password_enc;
   const displayName = patch.displayName !== undefined ? patch.displayName.trim() : existing.display_name;
@@ -324,12 +367,15 @@ export async function updateImapAccount(
   ]);
 
   runtimeHooks?.reloadAccounts();
-  const updated = await getImapAccount(env.DB, accountId, user.id);
+  const allAccounts = await listImapAccounts(env.DB, user);
+  const found = allAccounts.find((a) => a.id === accountId);
+  if (found) return found;
+  const updated = await getImapAccount(env.DB, accountId, user);
   return toSummary(updated);
 }
 
-export async function removeImapAccount(env: Env, user: Pick<SessionUser, 'id'>, accountId: number): Promise<void> {
-  const existing = await getImapAccount(env.DB, accountId, user.id);
+export async function removeImapAccount(env: Env, user: Pick<SessionUser, 'id' | 'role'>, accountId: number): Promise<void> {
+  const existing = await getImapAccount(env.DB, accountId, user);
   const blobs = await deleteMailbox(env.DB, existing.mailbox_id);
   const settings = await loadSettings(env.DB);
   const raws = [

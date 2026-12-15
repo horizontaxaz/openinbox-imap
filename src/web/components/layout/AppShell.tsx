@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { NavLink, Outlet, useNavigate } from 'react-router';
 import { useQueryClient } from '@tanstack/react-query';
-import { Command, Inbox, Keyboard, LayoutGrid, LogOut, Monitor, Moon, Settings, Sun, UserRound } from 'lucide-react';
+import { Command, Inbox, Keyboard, LayoutGrid, LogOut, Mail, Monitor, Moon, Settings, Sun, UserRound, UsersRound } from 'lucide-react';
 import { useSession } from '../../lib/session';
 import { errorText, post } from '../../lib/api';
 import type { Session } from '../../lib/types';
@@ -86,7 +86,14 @@ export function AppShell() {
         </NavLink>
         <nav className="flex items-center gap-0.5">
           {nav('/mail', 'Mail', Inbox)}
-          {session?.selfHosted ? nav('/settings/accounts', 'Mailboxes', Settings) : isAdmin && nav('/admin', 'Admin', LayoutGrid)}
+          {session?.selfHosted ? (
+            <>
+              {isAdmin && nav('/settings/accounts', 'Mailboxes', Mail)}
+              {isAdmin && nav('/admin/users', 'Users', UsersRound)}
+            </>
+          ) : (
+            isAdmin && nav('/admin', 'Admin', LayoutGrid)
+          )}
         </nav>
         <div className="flex-1" />
         <button

@@ -5,11 +5,11 @@ import { ArrowLeft, AtSign, ChevronRight, CircleCheck, Clock, Copy, Crown, KeyRo
 import { del, get, patch, post, put, errorText } from '../../lib/api';
 import { timeAgo } from '../../lib/format';
 import { useAction, useInvalidate } from '../../lib/hooks';
-import { useUser } from '../../lib/session';
+import { useSession, useUser } from '../../lib/session';
 import { cn, copyText } from '../../lib/utils';
 import type { DomainInfo, MailboxAdmin, UserSummary } from '../../lib/types';
 import { Button } from '../../components/ui/button';
-import { AddressInput, ChoiceCards, Field, Input, SegmentedControl, Select, Switch, Tick } from '../../components/ui/form';
+import { AddressInput, Checkbox, ChoiceCards, Field, Input, PasswordInput, SegmentedControl, Select, Switch, Tick } from '../../components/ui/form';
 import { Alert, Avatar, Badge, Card, CardHeader, CopyButton, EmptyState, PageHeader, PageSpinner } from '../../components/ui/misc';
 import { ConfirmDialog, Dialog, useToast } from '../../components/ui/overlay';
 
@@ -425,32 +425,50 @@ function SecretDialog({ secret, onClose }: { secret: { name: string; email: stri
 }
 
 function CreateUserDialog({ onClose, onCreated }: { onClose: () => void; onCreated: (r: { name: string; email: string; password: string }) => void }) {
-  const domains = useQuery({ queryKey: ['admin', 'domains'], queryFn: () => get<DomainInfo[]>('/admin/domains') });
+  const { data: session } = useSession();
+  const selfHosted = !!session?.selfHosted;
+  const domains = useQuery({ queryKey: ['admin', 'domains'], queryFn: () => get<DomainInfo[]>('/admin/domains'), enabled: !selfHosted });
   const mailboxes = useQuery({ queryKey: ['admin', 'mailboxes'], queryFn: () => get<MailboxAdmin[]>('/admin/mailboxes') });
   const [name, setName] = useState('');
   const [role, setRole] = useState<'member' | 'admin'>('member');
-  const [mode, setMode] = useState<'new' | 'existing'>('new');
+  const [mode, setMode] = useState<'new' | 'existing'>(selfHosted ? 'existing' : 'new');
   const [localPart, setLocalPart] = useState('');
   const [domainId, setDomainId] = useState<number | ''>('');
   const [email, setEmail] = useState('');
-  const [shared, setShared] = useState<number[]>([]);
+  const [password, setPassword] = useState('');
+  const [mustChange, setMustChange] = useState(true);
+  // Map of mailboxId -> canSend
+  const [access, setAccess] = useState<Record<number, boolean>>({});
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const domainList = domains.data ?? [];
   const domain = domainList.find((d) => d.id === domainId) ?? domainList[0];
   const suggested = name.toLowerCase().replace(/[^a-z0-9]+/g, '.').replace(/^\.|\.$/g, '');
 
+  const toggleMailbox = (id: number, on: boolean) =>
+    setAccess((prev) => {
+      const next = { ...prev };
+      if (on) next[id] = true;
+      else delete next[id];
+      return next;
+    });
+
+  const setCanSend = (id: number, canSend: boolean) =>
+    setAccess((prev) => (id in prev ? { ...prev, [id]: canSend } : prev));
+
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setBusy(true);
     setError('');
     try {
+      const mailboxAccess = Object.entries(access).map(([id, canSend]) => ({ mailboxId: Number(id), canSend }));
       const r = await post<{ email: string; password: string }>('/admin/users', {
         name,
         role,
-        email: mode === 'existing' ? email : undefined,
-        newMailbox: mode === 'new' ? { localPart: localPart || suggested, domainId: domain?.id } : null,
-        mailboxIds: shared,
+        email: selfHosted || mode === 'existing' ? email : undefined,
+        newMailbox: !selfHosted && mode === 'new' ? { localPart: localPart || suggested, domainId: domain?.id } : null,
+        mailboxAccess,
+        ...(password.trim() ? { password: password.trim(), mustChangePassword: mustChange } : {}),
       });
       onCreated({ name, ...r });
     } catch (err) {
@@ -464,12 +482,15 @@ function CreateUserDialog({ onClose, onCreated }: { onClose: () => void; onCreat
       open
       onClose={onClose}
       title="Add a user"
-      description="They get a temporary password and choose their own on first sign-in."
+      description={
+        selfHosted
+          ? 'Create a login and choose which connected IMAP mailboxes they can access.'
+          : 'They get a temporary password and choose their own on first sign-in.'
+      }
       footer={
         <>
           <Button onClick={onClose}>Cancel</Button>
-          {/* The domains load with the dialog; until then a new inbox has no domain to go on. */}
-          <Button variant="primary" type="submit" form="create-user" loading={busy} disabled={mode === 'new' && !domain}>
+          <Button variant="primary" type="submit" form="create-user" loading={busy} disabled={!selfHosted && mode === 'new' && !domain}>
             Add user
           </Button>
         </>
@@ -479,7 +500,7 @@ function CreateUserDialog({ onClose, onCreated }: { onClose: () => void; onCreat
         {error && <Alert tone="danger">{error}</Alert>}
         <div className="grid grid-cols-[1fr_150px] gap-2.5">
           <Field label="Name" id="name">
-            <Input id="name" value={name} onChange={(e) => setName(e.target.value)} required autoFocus />
+            <Input id="name" value={name} onChange={(e) => setName(e.target.value)} required autoFocus placeholder="Jane Doe" />
           </Field>
           <Field label="Role" id="role">
             <Select id="role" value={role} onChange={(e) => setRole(e.target.value as 'member' | 'admin')}>
@@ -488,41 +509,75 @@ function CreateUserDialog({ onClose, onCreated }: { onClose: () => void; onCreat
             </Select>
           </Field>
         </div>
-        <p className="-mt-2 text-xs text-muted">{role === 'admin' ? 'Admins manage domains, providers, inboxes and users.' : 'Members use their inboxes and nothing else.'}</p>
-        <ChoiceCards
-          value={mode}
-          onChange={setMode}
-          options={[
-            { value: 'new', label: 'Create a new inbox', hint: 'This becomes their inbox and their sign-in.' },
-            { value: 'existing', label: 'Sign-in email only', hint: 'Any address; give them access to shared inboxes below.' },
-          ]}
-        />
-        {mode === 'new' ? (
+        <p className="-mt-2 text-xs text-muted">
+          {role === 'admin'
+            ? selfHosted
+              ? 'Admins manage IMAP mailboxes, inbox access, and users.'
+              : 'Admins manage domains, providers, inboxes and users.'
+            : 'Members see only the mailboxes assigned to them.'}
+        </p>
+
+        {!selfHosted && (
+          <ChoiceCards
+            value={mode}
+            onChange={setMode}
+            options={[
+              { value: 'new', label: 'Create a new inbox', hint: 'This becomes their inbox and their sign-in.' },
+              { value: 'existing', label: 'Sign-in email only', hint: 'Any address; give them access to shared inboxes below.' },
+            ]}
+          />
+        )}
+
+        {!selfHosted && mode === 'new' ? (
           <Field label="Their address" id="local">
             <AddressInput id="local" local={localPart} onLocal={setLocalPart} domainId={domain?.id} onDomain={setDomainId} domains={domainList} placeholder={suggested || 'jane'} />
           </Field>
         ) : (
-          <Field label="Sign-in email" id="email">
-            <Input id="email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} required />
+          <Field label="Sign-in email" id="email" hint={selfHosted ? 'The email address they use to log in to OpenInbox.' : undefined}>
+            <Input id="email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} required placeholder="jane@example.com" />
           </Field>
         )}
-        {!!mailboxes.data?.length && (
-          <Field label="Also give access to">
-            <div className="scroll-thin flex max-h-40 flex-col gap-2 overflow-y-auto pt-0.5">
+
+        {selfHosted && (
+          <div className="space-y-2">
+            <Field label="Initial password (optional)" id="initial-password" hint="Leave blank to auto-generate a 16-character temporary password.">
+              <PasswordInput id="initial-password" value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Auto-generated if empty" autoComplete="new-password" />
+            </Field>
+            {password.trim().length > 0 && (
+              <Checkbox checked={mustChange} onChange={setMustChange} label="Require password change on first sign-in" />
+            )}
+          </div>
+        )}
+
+        <Field
+          label={selfHosted ? 'Assign mailboxes' : 'Also give access to'}
+          hint={!mailboxes.data?.length ? 'No mailboxes connected yet. Connect one in Mailboxes first, or assign access later.' : undefined}
+        >
+          {!!mailboxes.data?.length && (
+            <div className="scroll-thin flex max-h-48 flex-col divide-y divide-border overflow-y-auto rounded-lg border border-border">
               {mailboxes.data.map((m) => {
-                const on = shared.includes(m.id);
-                const toggle = (v: boolean) => setShared((s) => (v ? [...s, m.id] : s.filter((x) => x !== m.id)));
+                const on = m.id in access;
+                const canSend = access[m.id] ?? true;
                 return (
-                  <div key={m.id} className="flex cursor-pointer items-center gap-2.5 text-[13px]" onClick={() => toggle(!on)}>
-                    <Tick checked={on} onChange={toggle} label={m.address} />
-                    {m.address}
-                    <span className="truncate text-faint">· {m.displayName || (m.kind === 'shared' ? 'Shared inbox' : 'Personal')}</span>
+                  <div
+                    key={m.id}
+                    className="flex cursor-pointer items-center gap-2.5 px-3 py-2 text-[13px] hover:bg-surface-2"
+                    onClick={() => toggleMailbox(m.id, !on)}
+                  >
+                    <Tick checked={on} onChange={(v) => toggleMailbox(m.id, v)} label={m.address} />
+                    <span className="min-w-0 flex-1 truncate font-medium">{m.address}</span>
+                    {on && (
+                      <span className="flex shrink-0 items-center gap-1.5 text-xs text-muted" onClick={(e) => e.stopPropagation()}>
+                        Can send
+                        <Switch checked={canSend} onChange={(v) => setCanSend(m.id, v)} label={`Can send from ${m.address}`} />
+                      </span>
+                    )}
                   </div>
                 );
               })}
             </div>
-          </Field>
-        )}
+          )}
+        </Field>
       </form>
     </Dialog>
   );

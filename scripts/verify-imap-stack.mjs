@@ -219,6 +219,67 @@ try {
   const uploaded = await uploadRes.json();
   assert.equal(uploaded.filename, 'hello.txt');
 
+  // 7. Create a member user assigned ONLY to Yahoo (read-only) and verify access isolation
+  const createUserRes = await req('/api/admin/users', {
+    method: 'POST',
+    body: JSON.stringify({
+      name: 'Jane Member',
+      email: 'jane@example.com',
+      role: 'member',
+      password: 'JanePassword123!',
+      mustChangePassword: false,
+      mailboxAccess: [{ mailboxId: yahoo.mailboxId, canSend: false }],
+    }),
+  });
+  assert.equal(createUserRes.status, 200, `createUser failed: ${await createUserRes.clone().text()}`);
+  const createdUser = await createUserRes.json();
+
+  // Admin sees Jane assigned on /api/imap/accounts
+  const adminAccountsRes = await req('/api/imap/accounts');
+  assert.equal(adminAccountsRes.status, 200);
+  const adminAccounts = await adminAccountsRes.json();
+  const yahooAcc = adminAccounts.find((a) => a.id === yahoo.id);
+  assert.ok(yahooAcc.members.some((m) => m.userId === createdUser.id && m.canSend === false), 'Admin should see Jane assigned read-only to Yahoo');
+
+  // Reassign Yahoo exclusively to Jane (removing admin from mailbox_members) and verify admin still sees it in /api/imap/accounts
+  const membersRes = await req(`/api/admin/mailboxes/${yahoo.mailboxId}/members`, {
+    method: 'PUT',
+    body: JSON.stringify({ members: [{ userId: createdUser.id, canSend: true }] }),
+  });
+  assert.equal(membersRes.status, 200);
+  const adminAfterUnassign = await (await req('/api/imap/accounts')).json();
+  assert.equal(adminAfterUnassign.length, 3, 'Admin should still see all 3 IMAP accounts even when not a member of Yahoo');
+
+  // Sign in as Jane in a separate cookie jar and verify strict mailbox isolation & role checks
+  const savedAdminCookies = cookies;
+  cookies = new Map();
+  await req('/api/auth/session');
+  const janeLogin = await req('/api/auth/login', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'jane@example.com', password: 'JanePassword123!' }),
+  });
+  assert.equal(janeLogin.status, 200, `Jane login failed: ${await janeLogin.clone().text()}`);
+
+  const janeBoxes = await (await req('/api/mailboxes')).json();
+  assert.equal(janeBoxes.length, 1, 'Jane should only see her 1 assigned mailbox');
+  assert.equal(janeBoxes[0].address, 'alex@yahoo.com');
+  assert.equal(janeBoxes[0].canSend, true);
+
+  const janeImapAccs = await (await req('/api/imap/accounts')).json();
+  assert.equal(janeImapAccs.length, 1, 'Jane should only see her assigned IMAP account');
+
+  const janeAdminCheck = await req('/api/admin/users');
+  assert.equal(janeAdminCheck.status, 403, 'Members must not access admin user management');
+
+  const janeAddImap = await req('/api/imap/accounts', {
+    method: 'POST',
+    body: JSON.stringify({ email: 'x@aol.com', imapHost: 'imap.aol.com', smtpHost: 'smtp.aol.com', password: 'p', skipVerify: true }),
+  });
+  assert.equal(janeAddImap.status, 403, 'Members must not add/edit global IMAP accounts');
+
+  // Restore admin cookies for cleanup
+  cookies = savedAdminCookies;
+
   // Clean up test accounts via API
   for (const acc of [icloud, yahoo, aol]) {
     const delRes = await req(`/api/imap/accounts/${acc.id}`, { method: 'DELETE' });
@@ -232,6 +293,7 @@ try {
     fts5Search: true,
     twoWayQueue: actions,
     localUploads: true,
+    multiUserIsolation: true,
   });
 } finally {
   await srv.shutdown();

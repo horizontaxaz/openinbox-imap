@@ -45,7 +45,9 @@ export const createUserSchema = z.object({
   email: z.string().trim().max(254).optional(),
   newMailbox: z.object({ localPart: z.string().trim().min(1).max(64), domainId: id }).nullable().optional(),
   mailboxIds: z.array(id).max(100).optional(),
+  mailboxAccess: z.array(z.object({ mailboxId: id, canSend: z.boolean().default(true) })).max(100).optional(),
   password: z.string().max(256).optional(),
+  mustChangePassword: z.boolean().optional(),
 });
 
 export const updateUserSchema = z.object({
