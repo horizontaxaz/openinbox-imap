@@ -253,6 +253,73 @@ try {
   const uploaded = await uploadRes.json();
   assert.equal(uploaded.filename, 'hello.txt');
 
+  // Test inline image paste workflow: upload PNG -> preview via GET /api/uploads/:id -> saveDraft converts to cid: + data:image URI conversion
+  const tinyPngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=';
+  const tinyPngBytes = Buffer.from(tinyPngB64, 'base64');
+  const imgUpRes = await req('/api/uploads', {
+    method: 'POST',
+    headers: { 'content-type': 'image/png', 'x-filename': 'screenshot.png' },
+    body: tinyPngBytes,
+  });
+  assert.equal(imgUpRes.status, 200, `Inline image upload failed: ${await imgUpRes.clone().text()}`);
+  const imgUp = await imgUpRes.json();
+
+  const previewRes = await req(`/api/uploads/${imgUp.id}`);
+  assert.equal(previewRes.status, 200, 'Inline image upload preview must return 200');
+  assert.equal(previewRes.headers.get('content-type'), 'image/png');
+  const previewBuf = Buffer.from(await previewRes.arrayBuffer());
+  assert.equal(previewBuf.byteLength, tinyPngBytes.byteLength);
+
+  const inlineDraftRes = await req('/api/drafts', {
+    method: 'POST',
+    body: JSON.stringify({
+      mailboxId: icloud.mailboxId,
+      from: 'alex@icloud.com',
+      to: [{ name: 'Bob', address: 'bob@example.com' }],
+      cc: [],
+      bcc: [],
+      subject: 'Screenshot inline test',
+      html: `<p>See screenshot:</p><p><img src="/api/uploads/${imgUp.id}" alt="screenshot.png"></p><p><img src="data:image/png;base64,${tinyPngB64}" alt="pasted"></p>`,
+    }),
+  });
+  assert.equal(inlineDraftRes.status, 200, `Inline draft save failed: ${await inlineDraftRes.clone().text()}`);
+  const inlineDraft = await inlineDraftRes.json();
+  assert.equal(inlineDraft.attachments.length, 0, 'Inline images must not appear as regular file attachment chips');
+  assert.equal(inlineDraft.inlineAttachments.length, 2, 'Both uploaded and data-URI inline images should become CID inline attachments');
+
+  const inlineThreadRes = await req(`/api/threads/${inlineDraft.threadId}`);
+  assert.equal(inlineThreadRes.status, 200);
+  const inlineThread = await inlineThreadRes.json();
+  const savedHtml = inlineThread.messages[0].html;
+  assert.ok(!savedHtml.includes('/api/uploads/'), 'Stored draft HTML must rewrite /api/uploads/ to cid:');
+  assert.ok(!savedHtml.includes('data:image/png'), 'Stored draft HTML must rewrite data:image to cid:');
+  for (const inl of inlineDraft.inlineAttachments) {
+    assert.ok(savedHtml.includes(`cid:${inl.contentId}`), `Stored draft HTML should reference cid:${inl.contentId}`);
+    const attImgRes = await req(`/api/attachments/${inl.id}?inline=1`);
+    assert.equal(attImgRes.status, 200, 'Inline CID attachment must be previewable via /api/attachments/:id?inline=1');
+    assert.equal(attImgRes.headers.get('content-type'), 'image/png');
+  }
+
+  // Re-save draft keeping only the first inline image via /api/attachments/:id?inline=1 -> second one gets cleaned up
+  const kept = inlineDraft.inlineAttachments[0];
+  const resavedRes = await req(`/api/drafts/${inlineDraft.id}`, {
+    method: 'PUT',
+    body: JSON.stringify({
+      mailboxId: icloud.mailboxId,
+      from: 'alex@icloud.com',
+      to: [{ name: 'Bob', address: 'bob@example.com' }],
+      cc: [],
+      bcc: [],
+      subject: 'Screenshot inline test',
+      html: `<p>Updated:</p><p><img src="/api/attachments/${kept.id}?inline=1" alt="screenshot.png"></p>`,
+    }),
+  });
+  assert.equal(resavedRes.status, 200);
+  const resaved = await resavedRes.json();
+  assert.equal(resaved.inlineAttachments.length, 1, 'Removed inline image should be pruned on re-save');
+  assert.equal(resaved.inlineAttachments[0].id, kept.id);
+  await req(`/api/drafts/${inlineDraft.id}`, { method: 'DELETE' });
+
   // 7. Create a member user assigned ONLY to Yahoo (read-only) and verify access isolation
   const createUserRes = await req('/api/admin/users', {
     method: 'POST',

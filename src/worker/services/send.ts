@@ -3,6 +3,7 @@
 //   override, else default, falling back down the priority list when a cap is hit) -> check quota
 //   -> send with our own Message-ID, also appended to References -> archive the sent .eml and store
 //   the provider message ID, or mark failed (retryable failures retry from cron with backoff).
+import { Buffer } from 'node:buffer';
 import type { Env } from '../env';
 import { PROVIDER_INFO } from '../../shared/constants';
 import { loadSettings, type AppSettings } from '../db/settings';
@@ -17,8 +18,8 @@ import { buildMime } from '../mail/mime';
 import { scan } from '../mail/scan';
 import { htmlToText, makeSnippet } from '../mail/html';
 import { buildReferences, newMessageId, normalizeSubject } from '../mail/threading';
-import { decodeAttachment } from '../mail/decode';
-import { activeStore, storeFor } from '../storage';
+import { decodeAttachment, isInlineSafe } from '../mail/decode';
+import { activeStore, r2Store, storeFor } from '../storage';
 import { adapterFor, type ProviderRow } from '../providers';
 import { ProviderError, type OutgoingAttachment, type OutgoingMessage } from '../providers/types';
 import { fitBody } from './bodies';
@@ -93,6 +94,21 @@ export interface DraftResult {
   id: number;
   threadId: number;
   attachments: { id: number; filename: string; size: number; uploadId: string | null }[];
+  inlineAttachments: { id: number; uploadId: string | null; contentId: string }[];
+}
+
+const DATA_IMAGE_RE = /src=(["'])data:(image\/(?:png|jpeg|jpg|gif|webp));base64,([A-Za-z0-9+/=\s]+)\1/gi;
+const UPLOAD_IMAGE_RE = /src=(["'])\/api\/uploads\/([a-zA-Z0-9-]+)\1/gi;
+const ATT_IMAGE_RE = /src=(["'])\/api\/attachments\/(\d+)(?:\?[^"']*)?\1/gi;
+const CID_IMAGE_RE = /src=(["'])cid:([^"'\s>]+)\1/gi;
+const MAX_INLINE_DATA_BYTES = 10 * 1024 * 1024;
+
+function extForMime(mime: string): string {
+  const m = mime.toLowerCase();
+  if (m === 'image/jpeg' || m === 'image/jpg') return 'jpg';
+  if (m === 'image/gif') return 'gif';
+  if (m === 'image/webp') return 'webp';
+  return 'png';
 }
 
 export async function saveDraft(env: Env, user: SessionUser, input: ComposeInput, draftId?: number): Promise<DraftResult> {
@@ -102,11 +118,9 @@ export async function saveDraft(env: Env, user: SessionUser, input: ComposeInput
   const cc = cleanList(input.cc);
   const bcc = cleanList(input.bcc);
   const subject = input.subject.replace(/[\r\n]+/g, ' ').trim().slice(0, 900);
-  const html = input.html ?? '';
+  let html = input.html ?? '';
   const text = input.text ?? htmlToText(html);
   const now = Date.now();
-  const body = fitBody({ subject, fromText: `${from.displayName} ${from.address}`, toText: [...to, ...cc].map((a) => `${a.name} ${a.address}`).join(', '), text, html, headers: [] });
-  if (body.truncated) throw badRequest('This message is too long to save.');
   const stmts: D1PreparedStatement[] = [];
   let id = draftId;
   let threadId: number;
@@ -116,6 +130,145 @@ export async function saveDraft(env: Env, user: SessionUser, input: ComposeInput
     if (!existing || existing.mailbox_id !== input.mailboxId) throw notFound('Draft not found.');
     if (existing.status !== 'draft') throw badRequest('This message has already been sent.');
     threadId = existing.thread_id;
+  } else {
+    id = newId();
+    threadId = 0; // resolved below
+  }
+
+  // Extract inline images from HTML and normalize them to RFC-standard cid: inline attachments.
+  const inlineKeepIds = new Set<number>();
+  const inlineNewAttachments: { id: number; filename: string; contentType: string; size: number; contentId: string; uploadKey: string; deleteUploadId?: string }[] = [];
+  const existingInline = draftId
+    ? await all<{ id: number; content_id: string | null; upload_key: string | null }>(
+        db,
+        'SELECT id, content_id, upload_key FROM attachments WHERE message_id = ? AND inline = 1',
+        id,
+      )
+    : [];
+
+  // 1) Uploaded inline images: /api/uploads/:uploadId -> cid:...
+  const uploadMatches = [...html.matchAll(UPLOAD_IMAGE_RE)];
+  const uploadCidMap = new Map<string, string>();
+  for (const m of uploadMatches) {
+    const uploadId = m[2];
+    if (uploadCidMap.has(uploadId)) continue;
+    const already = existingInline.find((x) => x.upload_key === `uploads/${uploadId}` && x.content_id);
+    if (already?.content_id) {
+      inlineKeepIds.add(already.id);
+      uploadCidMap.set(uploadId, already.content_id);
+      continue;
+    }
+    const u = await first<{ storage_key: string; filename: string; content_type: string; size: number }>(
+      db,
+      'SELECT storage_key, filename, content_type, size FROM uploads WHERE id = ? AND user_id = ?',
+      uploadId,
+      user.id,
+    );
+    if (!u || !isInlineSafe(u.content_type)) continue;
+    const cid = `${crypto.randomUUID()}@openinbox.inline`;
+    const attId = newId();
+    inlineKeepIds.add(attId);
+    uploadCidMap.set(uploadId, cid);
+    inlineNewAttachments.push({
+      id: attId,
+      filename: u.filename || `image.${extForMime(u.content_type)}`,
+      contentType: u.content_type,
+      size: u.size,
+      contentId: cid,
+      uploadKey: u.storage_key,
+      deleteUploadId: uploadId,
+    });
+  }
+  if (uploadCidMap.size) {
+    html = html.replace(UPLOAD_IMAGE_RE, (full, q: string, uploadId: string) => {
+      const cid = uploadCidMap.get(uploadId);
+      return cid ? `src=${q}cid:${cid}${q}` : full;
+    });
+  }
+
+  // 2) Existing inline attachments rendered in editor: /api/attachments/:attId?inline=1 -> cid:...
+  const attMatches = [...html.matchAll(ATT_IMAGE_RE)];
+  const attCidMap = new Map<number, string>();
+  for (const m of attMatches) {
+    const attId = Number(m[2]);
+    if (!Number.isFinite(attId) || attCidMap.has(attId)) continue;
+    const local = existingInline.find((x) => x.id === attId && x.content_id);
+    if (local?.content_id) {
+      inlineKeepIds.add(local.id);
+      attCidMap.set(attId, local.content_id);
+      continue;
+    }
+    // Inline image copied from another message in the same mailbox (e.g. reply/forward): reference it.
+    const src = await first<{ filename: string; content_type: string; size: number; content_id: string | null; mailbox_id: number }>(
+      db,
+      'SELECT a.filename, a.content_type, a.size, a.content_id, g.mailbox_id FROM attachments a JOIN messages g ON g.id = a.message_id WHERE a.id = ?',
+      attId,
+    );
+    if (!src || src.mailbox_id !== input.mailboxId || !isInlineSafe(src.content_type)) continue;
+    const cid = src.content_id || `${crypto.randomUUID()}@openinbox.inline`;
+    const newAttId = newId();
+    inlineKeepIds.add(newAttId);
+    attCidMap.set(attId, cid);
+    inlineNewAttachments.push({
+      id: newAttId,
+      filename: src.filename || `image.${extForMime(src.content_type)}`,
+      contentType: src.content_type,
+      size: src.size,
+      contentId: cid,
+      uploadKey: `att:${attId}`,
+    });
+  }
+  if (attCidMap.size) {
+    html = html.replace(ATT_IMAGE_RE, (full, q: string, rawId: string) => {
+      const cid = attCidMap.get(Number(rawId));
+      return cid ? `src=${q}cid:${cid}${q}` : full;
+    });
+  }
+
+  // 3) Pasted data:image/...;base64,... -> store in blob store & convert to cid:...
+  const dataMatches = [...html.matchAll(DATA_IMAGE_RE)];
+  if (dataMatches.length) {
+    const settings = await loadSettings(db);
+    const store = settings.storageMode === 'r2' || env.DATA_DIR ? await r2Store(env, settings) : null;
+    if (store) {
+      const replacements: { full: string; next: string }[] = [];
+      for (const m of dataMatches) {
+        const [full, q, rawMime, b64] = m;
+        const mime = rawMime.toLowerCase() === 'image/jpg' ? 'image/jpeg' : rawMime.toLowerCase();
+        if (!isInlineSafe(mime)) continue;
+        const bytes = Buffer.from(b64.replace(/\s+/g, ''), 'base64');
+        if (!bytes.byteLength || bytes.byteLength > MAX_INLINE_DATA_BYTES) continue;
+        const uid = crypto.randomUUID();
+        const key = `uploads/${uid}`;
+        await store.put(key, new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength), mime);
+        const cid = `${uid}@openinbox.inline`;
+        const attId = newId();
+        inlineKeepIds.add(attId);
+        inlineNewAttachments.push({
+          id: attId,
+          filename: `pasted-image.${extForMime(mime)}`,
+          contentType: mime,
+          size: bytes.byteLength,
+          contentId: cid,
+          uploadKey: key,
+        });
+        replacements.push({ full, next: `src=${q}cid:${cid}${q}` });
+      }
+      for (const r of replacements) html = html.replace(r.full, r.next);
+    }
+  }
+
+  // 4) Keep any already-present cid: references pointing to this draft's inline attachments.
+  for (const m of html.matchAll(CID_IMAGE_RE)) {
+    const cid = m[2].replace(/^<|>$/g, '').toLowerCase();
+    const match = existingInline.find((x) => x.content_id?.toLowerCase() === cid);
+    if (match) inlineKeepIds.add(match.id);
+  }
+
+  const body = fitBody({ subject, fromText: `${from.displayName} ${from.address}`, toText: [...to, ...cc].map((a) => `${a.name} ${a.address}`).join(', '), text, html, headers: [] });
+  if (body.truncated) throw badRequest('This message is too long to save.');
+
+  if (draftId) {
     stmts.push(
       db
         .prepare('UPDATE messages SET from_addr = ?, from_name = ?, to_addrs = ?, cc_addrs = ?, bcc_addrs = ?, subject = ?, snippet = ?, sent_at = ? WHERE id = ?')
@@ -126,7 +279,6 @@ export async function saveDraft(env: Env, user: SessionUser, input: ComposeInput
         .bind(subject, normalizeSubject(subject), now, threadId),
     );
   } else {
-    id = newId();
     let inReplyTo: string | null = null;
     let forwardedMessageId: number | null = null;
     let refs: string[];
@@ -173,12 +325,12 @@ export async function saveDraft(env: Env, user: SessionUser, input: ComposeInput
     );
   }
 
-  // Attachments: keep the listed ones, add new uploads, copy forwarded ones.
-  const keep = input.attachmentIds ?? [];
+  // Attachments: keep the listed ones (plus active inline images), add new uploads, copy forwarded ones.
+  const keep = [...new Set([...(input.attachmentIds ?? []), ...inlineKeepIds])];
   const current = await all<{ id: number; message_id: number }>(
     db,
-    keep.length ? `SELECT id, message_id FROM attachments WHERE id IN (${placeholders(keep.length)})` : 'SELECT id, message_id FROM attachments WHERE 0',
-    ...keep,
+    (input.attachmentIds ?? []).length ? `SELECT id, message_id FROM attachments WHERE id IN (${placeholders((input.attachmentIds ?? []).length)})` : 'SELECT id, message_id FROM attachments WHERE 0',
+    ...(input.attachmentIds ?? []),
   );
   // A save queued behind another one still lists an upload the earlier save already attached
   // (the composer learns the attachment id from that save's response), so keep those too.
@@ -192,6 +344,16 @@ export async function saveDraft(env: Env, user: SessionUser, input: ComposeInput
       )
       .bind(id, ...keep, ...uploadKeys),
   );
+  for (const inl of inlineNewAttachments) {
+    stmts.push(
+      db
+        .prepare('INSERT INTO attachments (id, message_id, filename, content_type, size, content_id, inline, stored, upload_key) VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?)')
+        .bind(inl.id, id, inl.filename, inl.contentType, inl.size, inl.contentId, inl.uploadKey),
+    );
+    if (inl.deleteUploadId) {
+      stmts.push(db.prepare('DELETE FROM uploads WHERE id = ?').bind(inl.deleteUploadId));
+    }
+  }
   for (const a of current.filter((x) => x.message_id !== id)) {
     // An attachment of another message (forwarding): reference it, decoded at send time.
     const src = await first<{ filename: string; content_type: string; size: number; mailbox_id: number }>(
@@ -221,19 +383,32 @@ export async function saveDraft(env: Env, user: SessionUser, input: ComposeInput
       db.prepare('DELETE FROM uploads WHERE id = ?').bind(uploadId),
     );
   }
-  stmts.push(db.prepare('UPDATE messages SET has_attachments = (SELECT COUNT(*) > 0 FROM attachments WHERE message_id = ?) WHERE id = ?').bind(id, id));
+  stmts.push(
+    db
+      .prepare('UPDATE messages SET has_attachments = (SELECT COUNT(*) > 0 FROM attachments WHERE message_id = ? AND (inline = 0 OR content_id IS NULL)) WHERE id = ?')
+      .bind(id, id),
+  );
   stmts.push(bumpState(db, input.mailboxId));
   await db.batch(stmts);
   // The composer maps its uploads to attachment ids, so later saves keep them.
-  const attachments = await all<{ id: number; filename: string; size: number; upload_key: string | null }>(
+  const attachments = await all<{ id: number; filename: string; size: number; inline: number; content_id: string | null; upload_key: string | null }>(
     db,
-    'SELECT id, filename, size, upload_key FROM attachments WHERE message_id = ? ORDER BY id',
+    'SELECT id, filename, size, inline, content_id, upload_key FROM attachments WHERE message_id = ? ORDER BY id',
     id,
   );
   return {
     id,
     threadId,
-    attachments: attachments.map((a) => ({ id: a.id, filename: a.filename, size: a.size, uploadId: a.upload_key?.startsWith('uploads/') ? a.upload_key.slice(8) : null })),
+    attachments: attachments
+      .filter((a) => !a.inline || !a.content_id)
+      .map((a) => ({ id: a.id, filename: a.filename, size: a.size, uploadId: a.upload_key?.startsWith('uploads/') ? a.upload_key.slice(8) : null })),
+    inlineAttachments: attachments
+      .filter((a) => !!a.inline && !!a.content_id)
+      .map((a) => ({
+        id: a.id,
+        uploadId: a.upload_key?.startsWith('uploads/') ? a.upload_key.slice(8) : null,
+        contentId: a.content_id!,
+      })),
   };
 }
 

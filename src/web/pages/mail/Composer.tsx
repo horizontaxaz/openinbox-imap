@@ -13,6 +13,7 @@ import {
   FileSpreadsheet,
   FileText,
   Forward,
+  ImagePlus,
   Italic,
   Link as LinkIcon,
   List,
@@ -34,7 +35,7 @@ import { bytes } from '../../lib/format';
 import { useSession } from '../../lib/session';
 import { cleanSignature } from '../../lib/sanitize';
 import { cn } from '../../lib/utils';
-import type { Address, Mailbox } from '../../lib/types';
+import type { Address, Attachment, Mailbox } from '../../lib/types';
 import { Button, IconButton } from '../../components/ui/button';
 import { Input } from '../../components/ui/form';
 import { Dialog, Menu, MenuItem, MenuLabel, MenuSeparator, useToast } from '../../components/ui/overlay';
@@ -77,6 +78,22 @@ export interface SendRequest {
 
 const SIGNATURE_MARK = 'data-oi-signature';
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
+const INLINE_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+
+// Rewrite cid: image references in a saved draft back to authenticated inline attachment URLs so
+// TipTap displays them when the draft is reopened.
+export function hydrateDraftHtml(html: string, attachments: Pick<Attachment, 'id' | 'contentId' | 'stored' | 'inline'>[]): string {
+  const byCid = new Map(
+    attachments
+      .filter((a) => a.inline && a.contentId && a.stored)
+      .map((a) => [a.contentId!.replace(/^<|>$/g, '').toLowerCase(), `/api/attachments/${a.id}?inline=1`]),
+  );
+  if (!byCid.size) return html;
+  return html.replace(/src=(["'])cid:([^"'\s>]+)\1/gi, (full, q: string, rawCid: string) => {
+    const url = byCid.get(rawCid.replace(/^<|>$/g, '').toLowerCase());
+    return url ? `src=${q}${url}${q}` : full;
+  });
+}
 
 // Where quoted history starts: the "On … wrote:" line before a reply's blockquote, or the
 // forwarded-message marker.
@@ -138,6 +155,41 @@ function splitDraftAndTail(html: string): { draftHtml: string; draftText: string
   return { draftHtml, draftText, tailHtml };
 }
 
+// Inline image node for pasted screenshots and inserted images.
+const InlineImage = Node.create({
+  name: 'image',
+  inline: true,
+  group: 'inline',
+  atom: true,
+  draggable: true,
+  addAttributes() {
+    return {
+      src: { default: '' },
+      alt: { default: '' },
+      title: { default: null },
+    };
+  },
+  parseHTML() {
+    return [
+      {
+        tag: 'img[src]',
+        getAttrs: (el) => {
+          const src = (el as HTMLElement).getAttribute('src')?.trim() ?? '';
+          if (!src || /^javascript:/i.test(src)) return false;
+          return {
+            src,
+            alt: (el as HTMLElement).getAttribute('alt') ?? '',
+            title: (el as HTMLElement).getAttribute('title'),
+          };
+        },
+      },
+    ];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ['img', HTMLAttributes];
+  },
+});
+
 // The signature as one block that keeps its own HTML. The editor's schema has no tables, images
 // or inline styles, so parsing a designed signature into it would flatten it (#11). The block
 // can be deleted but not edited in place; it is cleaned again whenever it is rendered.
@@ -159,7 +211,7 @@ const SignatureBlock = Node.create({
   },
 });
 
-function Toolbar({ editor, onLink }: { editor: Editor | null; onLink: () => void }) {
+function Toolbar({ editor, onLink, onImage }: { editor: Editor | null; onLink: () => void; onImage: () => void }) {
   if (!editor) return null;
   const btn = (label: string, Icon: typeof Bold, active: boolean, run: () => void) => (
     <Tooltip key={label} content={label}>
@@ -185,6 +237,7 @@ function Toolbar({ editor, onLink }: { editor: Editor | null; onLink: () => void
       {btn('Numbered list', ListOrdered, editor.isActive('orderedList'), () => editor.chain().focus().toggleOrderedList().run())}
       {btn('Quote', Quote, editor.isActive('blockquote'), () => editor.chain().focus().toggleBlockquote().run())}
       {btn('Link', LinkIcon, editor.isActive('link'), onLink)}
+      {btn('Insert image', ImagePlus, false, onImage)}
     </>
   );
 }
@@ -235,22 +288,119 @@ export function Composer({
   const [dragging, setDragging] = useState(false);
   const draftId = useRef<number | undefined>(initial.draftId);
   const dirty = useRef(false);
+  const suppressDirty = useRef(false);
   const saving = useRef<Promise<number | undefined> | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const imageInput = useRef<HTMLInputElement>(null);
+  const inlineUploadCount = useRef(0);
+  const pasteImagesRef = useRef<(files: File[]) => void>(() => undefined);
   const attachmentsOn = session?.storageMode === 'r2';
 
   const editor = useEditor({
-    extensions: [StarterKit.configure({ link: { openOnClick: false, autolink: true, HTMLAttributes: { rel: 'noopener noreferrer' } } }), SignatureBlock, Placeholder.configure({ placeholder: 'Write your message…' })],
+    extensions: [
+      StarterKit.configure({ link: { openOnClick: false, autolink: true, HTMLAttributes: { rel: 'noopener noreferrer' } } }),
+      InlineImage,
+      SignatureBlock,
+      Placeholder.configure({ placeholder: 'Write your message…' }),
+    ],
     content: initial.html,
     autofocus: variant === 'inline' ? 'start' : false,
+    editorProps: {
+      handlePaste: (_view, event) => {
+        const dt = event.clipboardData;
+        if (!dt) return false;
+        const images: File[] = [];
+        for (const item of Array.from(dt.items ?? [])) {
+          if (item.kind === 'file' && INLINE_IMAGE_TYPES.has(item.type)) {
+            const f = item.getAsFile();
+            if (f) images.push(f);
+          }
+        }
+        if (!images.length) {
+          for (const f of Array.from(dt.files ?? [])) {
+            if (INLINE_IMAGE_TYPES.has(f.type)) images.push(f);
+          }
+        }
+        if (!images.length) return false;
+        // If clipboard has plain text alongside an image (e.g. mixed document selection), let TipTap paste the text/HTML;
+        // otherwise intercept screenshots and "Copy image" so we upload and embed cleanly.
+        const plain = dt.getData('text/plain').trim();
+        if (plain) return false;
+        event.preventDefault();
+        pasteImagesRef.current(images);
+        return true;
+      },
+    },
     onUpdate: ({ editor: e }) => {
-      dirty.current = true;
+      if (!suppressDirty.current) dirty.current = true;
       // Read the HTML now: React runs updaters later, when this editor instance may already be
       // destroyed (StrictMode remounts it), and getHTML() on a destroyed editor throws.
       const html = e.getHTML();
       setState((s) => ({ ...s, html }));
     },
   });
+
+  const insertInlineImages = useCallback(
+    async (files: FileList | File[]) => {
+      if (!editor) return;
+      const list = Array.from(files).filter((f) => INLINE_IMAGE_TYPES.has(f.type));
+      if (!list.length) {
+        toast.error('Only PNG, JPEG, GIF, and WebP images can be pasted inline.');
+        return;
+      }
+      for (const file of list) {
+        if (file.size > 10 * 1024 * 1024) {
+          toast.error(`${file.name || 'Image'} is larger than 10 MB.`);
+          continue;
+        }
+        const ext = file.type === 'image/jpeg' ? 'jpg' : file.type === 'image/gif' ? 'gif' : file.type === 'image/webp' ? 'webp' : 'png';
+        const filename = file.name && file.name !== 'image.png' ? file.name : `pasted-image-${Date.now()}.${ext}`;
+        if (attachmentsOn) {
+          inlineUploadCount.current += 1;
+          try {
+            const r = await api<{ id: string }>('/uploads', {
+              raw: file,
+              headers: { 'Content-Type': file.type, 'X-Filename': encodeURIComponent(filename) },
+            });
+            editor
+              .chain()
+              .focus()
+              .insertContent({ type: 'image', attrs: { src: `/api/uploads/${r.id}`, alt: filename } })
+              .run();
+          } catch (e) {
+            toast.error(`Could not paste image: ${errorText(e)}`);
+          } finally {
+            inlineUploadCount.current = Math.max(0, inlineUploadCount.current - 1);
+          }
+        } else {
+          if (file.size > 512 * 1024) {
+            toast.error('Inline images larger than 512 KB require attachments storage.');
+            continue;
+          }
+          const dataUrl = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result ?? ''));
+            reader.onerror = () => reject(new Error('Could not read image'));
+            reader.readAsDataURL(file);
+          }).catch(() => '');
+          if (dataUrl) {
+            editor
+              .chain()
+              .focus()
+              .insertContent({ type: 'image', attrs: { src: dataUrl, alt: filename } })
+              .run();
+          }
+        }
+      }
+    },
+    [attachmentsOn, editor, toast],
+  );
+
+  useEffect(() => {
+    pasteImagesRef.current = (files: File[]) => {
+      void insertInlineImages(files);
+    };
+  }, [insertInlineImages]);
 
   const update = (patch: Partial<ComposeState>) => {
     dirty.current = true;
@@ -281,11 +431,43 @@ export function Composer({
       const run = (async () => {
         setSaved('saving');
         try {
-          type Saved = { id: number; attachments: { id: number; uploadId: string | null }[] };
+          type Saved = {
+            id: number;
+            attachments: { id: number; uploadId: string | null }[];
+            inlineAttachments?: { id: number; uploadId: string | null; contentId: string }[];
+          };
           const r = draftId.current ? await put<Saved>(`/drafts/${draftId.current}`, payload(s)) : await post<Saved>('/drafts', payload(s));
           draftId.current = r.id;
           dirty.current = false;
           setSaved('saved');
+          // Swap temporary /api/uploads/:id inline image URLs to persistent /api/attachments/:id?inline=1 URLs
+          // so the live editor keeps displaying them after the upload row moves to attachments.
+          if (editor && !editor.isDestroyed && r.inlineAttachments?.length) {
+            const byUpload = new Map(
+              r.inlineAttachments.filter((x) => x.uploadId).map((x) => [`/api/uploads/${x.uploadId}`, `/api/attachments/${x.id}?inline=1`]),
+            );
+            if (byUpload.size) {
+              const { tr, doc } = editor.state;
+              let changed = false;
+              doc.descendants((node, pos) => {
+                if (node.type.name === 'image') {
+                  const nextSrc = byUpload.get(String(node.attrs.src ?? ''));
+                  if (nextSrc) {
+                    tr.setNodeMarkup(pos, undefined, { ...node.attrs, src: nextSrc });
+                    changed = true;
+                  }
+                }
+              });
+              if (changed) {
+                suppressDirty.current = true;
+                try {
+                  editor.view.dispatch(tr);
+                } finally {
+                  suppressDirty.current = false;
+                }
+              }
+            }
+          }
           // Uploads are now attachments of the draft; remember their ids so later saves keep them.
           setState((cur) => ({
             ...cur,
@@ -307,7 +489,7 @@ export function Composer({
         saving.current = null;
       }
     },
-    [payload],
+    [editor, payload],
   );
 
   // Autosave 1.5 s after the last change.
@@ -321,7 +503,9 @@ export function Composer({
 
   const send = async (sendAt?: number | null) => {
     if (!state.to.length && !state.cc.length && !state.bcc.length) return toast.error('Add at least one recipient.');
-    if (state.attachments.some((a) => a.progress !== undefined && a.progress < 100)) return toast.error('Wait for attachments to finish uploading.');
+    if (inlineUploadCount.current > 0 || state.attachments.some((a) => a.progress !== undefined && a.progress < 100)) {
+      return toast.error('Wait for uploads to finish before sending.');
+    }
     if (!state.subject.trim() && !window.confirm('Send without a subject?')) return;
     try {
       const id = (dirty.current || !draftId.current ? await save(state) : draftId.current)!;
@@ -576,6 +760,17 @@ export function Composer({
     >
       {children}
       <input ref={fileInput} type="file" multiple hidden onChange={(e) => e.target.files && upload(e.target.files)} />
+      <input
+        ref={imageInput}
+        type="file"
+        accept="image/png,image/jpeg,image/gif,image/webp"
+        multiple
+        hidden
+        onChange={(e) => {
+          if (e.target.files?.length) void insertInlineImages(e.target.files);
+          e.target.value = '';
+        }}
+      />
       <Dialog
         open={linkOpen}
         onClose={() => setLinkOpen(false)}
@@ -631,7 +826,7 @@ export function Composer({
           {sendButton}
           <span className="mx-2 h-[18px] w-px bg-border max-sm:hidden" />
           <div className="flex items-center max-sm:hidden">
-            <Toolbar editor={editor} onLink={linkHandler} />
+            <Toolbar editor={editor} onLink={linkHandler} onImage={() => imageInput.current?.click()} />
           </div>
           {attachButton}
           {aiButton}
@@ -701,7 +896,7 @@ export function Composer({
         className="h-10 shrink-0 border-b border-border bg-transparent px-4 text-[13px] font-medium outline-none placeholder:font-normal placeholder:text-faint"
       />
       <div className="flex h-[38px] shrink-0 items-center gap-px border-b border-border px-2.5">
-        <Toolbar editor={editor} onLink={linkHandler} />
+        <Toolbar editor={editor} onLink={linkHandler} onImage={() => imageInput.current?.click()} />
       </div>
       <div className={cn('editor scroll-thin min-h-0 flex-1 overflow-y-auto', !expanded && 'max-h-[40vh]')}>
         <EditorContent editor={editor} />

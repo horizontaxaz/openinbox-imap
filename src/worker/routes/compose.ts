@@ -9,6 +9,7 @@ import { assertMailbox } from '../auth/access';
 import { currentUser } from '../auth/middleware';
 import { badRequest, HttpError, notFound } from '../lib/errors';
 import { cancelScheduled, deleteDraft, retryMessage, saveDraft, sendDraft } from '../services/send';
+import { contentDisposition, isInlineSafe } from '../mail/decode';
 import { r2Store } from '../storage';
 
 export const compose = new Hono<AppBindings>();
@@ -76,6 +77,30 @@ compose.post('/uploads', async (c) => {
     Date.now(),
   );
   return c.json({ id, filename, contentType, size: bytes.byteLength });
+});
+
+// Preview an uploaded inline image before the draft has been saved.
+compose.get('/uploads/:id', async (c) => {
+  const user = currentUser(c);
+  const u = await first<{ storage_key: string; filename: string; content_type: string }>(
+    c.env.DB,
+    'SELECT storage_key, filename, content_type FROM uploads WHERE id = ? AND user_id = ?',
+    c.req.param('id'),
+    user.id,
+  );
+  if (!u || !isInlineSafe(u.content_type)) throw notFound('Upload not found.');
+  const settings = await loadSettings(c.env.DB);
+  const bytes = await (await r2Store(c.env, settings))?.get(u.storage_key);
+  if (!bytes) throw notFound('Upload data not found.');
+  return new Response(bytes, {
+    headers: {
+      'Content-Type': u.content_type,
+      'Content-Disposition': contentDisposition('inline', u.filename || 'image'),
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; img-src 'self' data:; sandbox",
+      'Cache-Control': 'private, max-age=3600',
+    },
+  });
 });
 
 compose.delete('/uploads/:id', async (c) => {

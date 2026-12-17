@@ -55,7 +55,7 @@ import { ConfirmDialog, Menu, MenuItem, MenuLabel, MenuSeparator, useToast } fro
 import { Textarea } from '../../components/ui/form';
 import { Tooltip } from '../../components/ui/tooltip';
 import { MailFrame } from './MailFrame';
-import { Composer, withSignature, type ComposeState, type SendRequest } from './Composer';
+import { Composer, hydrateDraftHtml, withSignature, type ComposeState, type SendRequest } from './Composer';
 import { PickTimeDialog } from './PickTimeDialog';
 import { useThread, useThreadActions, type Action } from './data';
 
@@ -382,9 +382,11 @@ export function ThreadView({
                   cc: d.cc,
                   bcc: d.bcc,
                   subject: d.subject,
-                  html: d.html ?? `<p>${d.text}</p>`,
+                  html: hydrateDraftHtml(d.html ?? `<p>${d.text}</p>`, d.attachments),
                   replyToMessageId: null,
-                  attachments: d.attachments.map((a) => ({ key: `a-${a.id}`, attachmentId: a.id, filename: a.filename, size: a.size })),
+                  attachments: d.attachments
+                    .filter((a) => !a.inline || !a.contentId)
+                    .map((a) => ({ key: `a-${a.id}`, attachmentId: a.id, filename: a.filename, size: a.size })),
                   title: 'Draft',
                 })
               }

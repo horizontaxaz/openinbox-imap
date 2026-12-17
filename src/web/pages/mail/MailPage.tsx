@@ -5,7 +5,7 @@ import { Inbox } from 'lucide-react';
 import { api, errorText, post } from '../../lib/api';
 import { fullDate } from '../../lib/format';
 import { cn } from '../../lib/utils';
-import { withSignature, Composer, type ComposeState, type SendRequest } from './Composer';
+import { hydrateDraftHtml, withSignature, Composer, type ComposeState, type SendRequest } from './Composer';
 import { MailSidebar } from './MailSidebar';
 import { ThreadList } from './ThreadList';
 import { ThreadView } from './ThreadView';
@@ -116,7 +116,7 @@ function MailApp() {
     (t: ThreadSummary) => {
       // A new message that was never sent opens in the composer.
       if (t.messageCount === 0 && t.draftCount > 0) {
-        api<{ messages: { id: number; status: string; from: { address: string }; to: never[]; cc: never[]; bcc: never[]; subject: string; html: string | null; text: string; attachments: { id: number; filename: string; size: number }[] }[] }>(`/threads/${t.id}`).then((d) => {
+        api<{ messages: { id: number; status: string; from: { address: string }; to: never[]; cc: never[]; bcc: never[]; subject: string; html: string | null; text: string; attachments: { id: number; filename: string; size: number; inline: boolean; contentId: string | null; stored: boolean }[] }[] }>(`/threads/${t.id}`).then((d) => {
           const draft = d.messages.find((m) => m.status === 'draft');
           if (draft)
             openCompose({
@@ -128,8 +128,10 @@ function MailApp() {
               cc: draft.cc,
               bcc: draft.bcc,
               subject: draft.subject,
-              html: draft.html ?? `<p>${draft.text}</p>`,
-              attachments: draft.attachments.map((a) => ({ key: `a-${a.id}`, attachmentId: a.id, filename: a.filename, size: a.size })),
+              html: hydrateDraftHtml(draft.html ?? `<p>${draft.text}</p>`, draft.attachments),
+              attachments: draft.attachments
+                .filter((a) => !a.inline || !a.contentId)
+                .map((a) => ({ key: `a-${a.id}`, attachmentId: a.id, filename: a.filename, size: a.size })),
             });
         });
         return;
