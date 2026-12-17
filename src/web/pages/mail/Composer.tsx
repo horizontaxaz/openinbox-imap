@@ -24,6 +24,7 @@ import {
   Quote,
   Reply,
   SendHorizontal,
+  Sparkles,
   Trash2,
   Underline,
   X,
@@ -40,6 +41,7 @@ import { Dialog, Menu, MenuItem, MenuLabel, MenuSeparator, useToast } from '../.
 import { Tooltip } from '../../components/ui/tooltip';
 import { RecipientInput } from './RecipientInput';
 import { PickTimeDialog } from './PickTimeDialog';
+import { AiReplyPanel } from './AiReplyPanel';
 
 export interface ComposeAttachment {
   key: string;
@@ -63,6 +65,7 @@ export interface ComposeState {
   attachments: ComposeAttachment[];
   draftId?: number;
   title?: string;
+  openAi?: boolean;
 }
 
 export interface SendRequest {
@@ -100,6 +103,38 @@ export function withSignature(html: string, signature: string): string {
     t.content.insertBefore(block, [...t.content.children].find(startsQuote) ?? null);
   }
   return t.innerHTML;
+}
+
+function escapeHtml(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function aiTextToHtml(text: string): string {
+  const paragraphs = text
+    .trim()
+    .split(/\r?\n\s*\r?\n/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (!paragraphs.length) return '<p></p>';
+  return paragraphs.map((p) => `<p>${escapeHtml(p).replace(/\r?\n/g, '<br>')}</p>`).join('');
+}
+
+function splitDraftAndTail(html: string): { draftHtml: string; draftText: string; tailHtml: string } {
+  const t = document.createElement('template');
+  t.innerHTML = html;
+  const children = [...t.content.children];
+  const tailIndex = children.findIndex((el) => el.hasAttribute(SIGNATURE_MARK) || startsQuote(el));
+  const draftEls = tailIndex >= 0 ? children.slice(0, tailIndex) : children;
+  const tailEls = tailIndex >= 0 ? children.slice(tailIndex) : [];
+
+  const nonEmptyDraftEls = draftEls.filter((el) => (el.textContent ?? '').trim().length > 0 || el.querySelector('img,hr,table'));
+  const draftHtml = nonEmptyDraftEls.map((el) => el.outerHTML).join('');
+  const draftText = nonEmptyDraftEls
+    .map((el) => (el.textContent ?? '').trim())
+    .filter(Boolean)
+    .join('\n\n');
+  const tailHtml = tailEls.map((el) => el.outerHTML).join('');
+  return { draftHtml, draftText, tailHtml };
 }
 
 // The signature as one block that keeps its own HTML. The editor's schema has no tables, images
@@ -195,6 +230,7 @@ export function Composer({
   const [linkOpen, setLinkOpen] = useState(false);
   const [linkUrl, setLinkUrl] = useState('');
   const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [aiOpen, setAiOpen] = useState(!!initial.openAi);
   const [dragging, setDragging] = useState(false);
   const draftId = useRef<number | undefined>(initial.draftId);
   const dirty = useRef(false);
@@ -454,6 +490,25 @@ export function Composer({
       </Menu>
     </div>
   );
+  const getDraftText = () => splitDraftAndTail(editor?.getHTML() ?? state.html).draftText;
+
+  const insertAiText = (text: string) => {
+    const { draftHtml, tailHtml } = splitDraftAndTail(editor?.getHTML() ?? state.html);
+    const aiHtml = aiTextToHtml(text);
+    const nextHtml = `${draftHtml}${aiHtml}${tailHtml}`;
+    editor?.commands.setContent(nextHtml);
+    editor?.commands.focus('start');
+    update({ html: nextHtml });
+  };
+
+  const replaceAiDraft = (text: string) => {
+    const { tailHtml } = splitDraftAndTail(editor?.getHTML() ?? state.html);
+    const nextHtml = `${aiTextToHtml(text)}${tailHtml}`;
+    editor?.commands.setContent(nextHtml);
+    editor?.commands.focus('start');
+    update({ html: nextHtml });
+  };
+
   const attachButton = (
     <IconButton
       label={attachmentsOn ? 'Attach files' : 'Attachments are off (enable R2 in Admin)'}
@@ -461,6 +516,36 @@ export function Composer({
       onClick={() => fileInput.current?.click()}
       icon={<Paperclip />}
       className={tight}
+    />
+  );
+  const aiButton = (
+    <Tooltip content="AI Reply Assistant">
+      <button
+        type="button"
+        onClick={() => setAiOpen((o) => !o)}
+        aria-label="AI Reply Assistant"
+        aria-pressed={aiOpen}
+        className={cn(
+          'inline-flex items-center gap-1 rounded-md px-2 text-xs font-medium transition-colors',
+          inline ? 'h-7' : 'h-[30px]',
+          aiOpen ? 'bg-primary-soft text-primary-text' : 'text-muted hover:bg-surface-2 hover:text-fg',
+        )}
+      >
+        <Sparkles className="h-3.5 w-3.5" />
+        <span>AI</span>
+      </button>
+    </Tooltip>
+  );
+  const aiPanel = aiOpen && (
+    <AiReplyPanel
+      isReply={!!state.replyToMessageId}
+      replyToMessageId={state.replyToMessageId}
+      subject={state.subject}
+      fromEmail={state.from}
+      getDraftText={getDraftText}
+      onInsert={insertAiText}
+      onReplace={replaceAiDraft}
+      onClose={() => setAiOpen(false)}
     />
   );
   const status = (
@@ -539,6 +624,7 @@ export function Composer({
           <EditorContent editor={editor} />
         </div>
         {attachmentList}
+        {aiPanel}
         <div className="flex flex-wrap items-center gap-0.5 border-t border-border px-3 py-2">
           {sendButton}
           <span className="mx-2 h-[18px] w-px bg-border max-sm:hidden" />
@@ -546,6 +632,7 @@ export function Composer({
             <Toolbar editor={editor} onLink={linkHandler} />
           </div>
           {attachButton}
+          {aiButton}
           <div className="flex-1" />
           {status}
           {discardButton}
@@ -618,10 +705,12 @@ export function Composer({
         <EditorContent editor={editor} />
       </div>
       {attachmentList}
+      {aiPanel}
       <div className="flex shrink-0 items-center gap-0.5 border-t border-border px-3 py-2.5">
         {sendButton}
         <span className="mx-2.5 font-mono text-[11px] font-medium text-faint max-sm:hidden">{isMac ? '⌘↵' : 'Ctrl ↵'}</span>
         {attachButton}
+        {aiButton}
         <div className="flex-1" />
         {status}
         {discardButton}

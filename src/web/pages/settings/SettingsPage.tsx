@@ -1,12 +1,14 @@
 import { NavLink, Navigate, Route, Routes, useLocation } from 'react-router';
-import { CalendarClock, Download, Forward, Funnel, Mail, MonitorSmartphone, Palette, PenLine, ShieldCheck, Tag, UserRound } from 'lucide-react';
+import { CalendarClock, Download, Forward, Funnel, Mail, MonitorSmartphone, Palette, PenLine, ShieldCheck, Sparkles, Tag, UserRound } from 'lucide-react';
 import { cn } from '../../lib/utils';
 import { AppearanceSettings, DevicesSettings, ProfileSettings, SecuritySettings } from './AccountSettings';
 import { MAIL_SECTIONS, MailboxSettings, type MailSection } from './MailboxSettings';
 import { ImapAccountsSettings } from './ImapAccountsSettings';
+import { AiSettings } from './AiSettings';
 
 const ACCOUNT = [
   { to: 'accounts', label: 'Mailboxes (IMAP)', Icon: Mail, element: <ImapAccountsSettings /> },
+  { to: 'ai', label: 'AI Assistant', Icon: Sparkles, element: <AiSettings /> },
   { to: 'profile', label: 'Profile', Icon: UserRound, element: <ProfileSettings /> },
   { to: 'appearance', label: 'Appearance', Icon: Palette, element: <AppearanceSettings /> },
   { to: 'security', label: 'Security', Icon: ShieldCheck, element: <SecuritySettings /> },

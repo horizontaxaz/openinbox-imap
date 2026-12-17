@@ -42,6 +42,35 @@ export interface ImapAccount {
   createdAt: number;
 }
 
+export interface AiProvider {
+  id: number;
+  name: string;
+  type: 'gemini' | 'anthropic' | 'openai' | 'zai' | 'openai_compatible';
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+  isDefault: boolean;
+  temperature: number;
+  maxTokens: number;
+  createdAt: number;
+}
+
+export interface AiPrompt {
+  id: number;
+  shared: boolean;
+  canEdit: boolean;
+  name: string;
+  description: string;
+  systemPrompt: string;
+  promptTemplate: string;
+  scope: 'reply' | 'compose' | 'both';
+  askInput: boolean;
+  inputLabel: string;
+  providerId: number | null;
+  sortOrder: number;
+  createdAt: number;
+}
+
 export interface SessionUser {
   id: number;
   email: string;

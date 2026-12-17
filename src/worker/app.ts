@@ -21,6 +21,7 @@ import { admin } from './routes/admin';
 import { webhooks } from './routes/webhooks';
 import { bimi } from './routes/bimi';
 import { imap } from './routes/imap';
+import { ai } from './routes/ai';
 
 export const app = new Hono<AppBindings>().basePath('/api');
 
@@ -102,5 +103,6 @@ app.route('/admin', admin);
 
 app.use('*', requireUser);
 app.route('/imap', imap);
+app.route('/ai', ai);
 app.route('/', mail);
 app.route('/', compose);

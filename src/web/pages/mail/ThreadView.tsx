@@ -31,6 +31,7 @@ import {
   ReplyAll,
   RotateCw,
   ShieldCheck,
+  Sparkles,
   Star,
   StickyNote,
   Tag,
@@ -125,7 +126,7 @@ export function ThreadView({
     setCompose(null);
   }, [threadId]);
 
-  const startReply = (m: Message, kind: ReplyKind) => {
+  const startReply = (m: Message, kind: ReplyKind, openAi = false) => {
     if (!mailbox) return;
     const from = replyFrom(m, mailbox);
     const { to, cc } = kind === 'forward' ? { to: [], cc: [] } : replyRecipients(m, kind === 'replyAll', own);
@@ -142,6 +143,7 @@ export function ThreadView({
       replyToMessageId: kind === 'forward' ? null : m.id,
       attachments: kind === 'forward' ? m.attachments.filter((a) => a.stored && !a.inline).map((a) => ({ key: `att-${a.id}`, attachmentId: a.id, filename: a.filename, size: a.size })) : [],
       title: kind === 'forward' ? 'Forward' : kind === 'replyAll' ? 'Reply all' : 'Reply',
+      openAi,
     });
     setTimeout(() => document.getElementById('oi-reply')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 50);
   };
@@ -358,7 +360,7 @@ export function ThreadView({
                   }
                   canSend={data.canSend}
                   mailboxId={t.mailboxId}
-                  onReply={(kind) => startReply(m, kind)}
+                  onReply={(kind, openAi) => startReply(m, kind, openAi)}
                   onChanged={() => qc.invalidateQueries({ queryKey: ['thread', threadId] })}
                 />
               ))}
@@ -403,7 +405,7 @@ export function ThreadView({
             ) : (
               data.canSend &&
               last && (
-                <div className="hidden gap-2 pt-1 md:flex">
+                <div className="hidden flex-wrap gap-2 pt-1 md:flex">
                   {(
                     [
                       ['reply', 'Reply', <Reply />, 'R'],
@@ -418,6 +420,13 @@ export function ThreadView({
                       </span>
                     </Button>
                   ))}
+                  <Button
+                    icon={<Sparkles className="h-[15px] w-[15px] text-primary-text" />}
+                    onClick={() => startReply(last, 'reply', true)}
+                    className="border-primary/30 bg-primary-soft/50 px-3 text-primary-text hover:bg-primary-soft"
+                  >
+                    AI Reply
+                  </Button>
                 </div>
               )
             )}
@@ -427,15 +436,18 @@ export function ThreadView({
 
       {/* Mobile reply bar */}
       {!compose && data.canSend && last && (
-        <div className="grid shrink-0 grid-cols-3 gap-2 border-t border-border bg-surface px-3.5 pt-2.5 pb-[max(env(safe-area-inset-bottom),10px)] md:hidden">
-          <Button variant="primary" size="lg" className="justify-center" icon={<Reply className="h-4 w-4" />} onClick={() => startReply(last, 'reply')}>
+        <div className="grid shrink-0 grid-cols-4 gap-2 border-t border-border bg-surface px-3.5 pt-2.5 pb-[max(env(safe-area-inset-bottom),10px)] md:hidden">
+          <Button variant="primary" size="lg" className="justify-center px-2" icon={<Reply className="h-4 w-4" />} onClick={() => startReply(last, 'reply')}>
             Reply
           </Button>
-          <Button size="lg" className="justify-center bg-surface-2" icon={<ReplyAll className="h-4 w-4" />} onClick={() => startReply(last, 'replyAll')}>
+          <Button size="lg" className="justify-center bg-primary-soft px-2 text-primary-text" icon={<Sparkles className="h-4 w-4" />} onClick={() => startReply(last, 'reply', true)}>
+            AI
+          </Button>
+          <Button size="lg" className="justify-center bg-surface-2 px-2" icon={<ReplyAll className="h-4 w-4" />} onClick={() => startReply(last, 'replyAll')}>
             All
           </Button>
-          <Button size="lg" className="justify-center bg-surface-2" icon={<Forward className="h-4 w-4" />} onClick={() => startReply(last, 'forward')}>
-            Forward
+          <Button size="lg" className="justify-center bg-surface-2 px-2" icon={<Forward className="h-4 w-4" />} onClick={() => startReply(last, 'forward')}>
+            Fwd
           </Button>
         </div>
       )}
@@ -678,7 +690,7 @@ function MessageItem({
   onToggle: () => void;
   canSend: boolean;
   mailboxId: number;
-  onReply: (kind: ReplyKind) => void;
+  onReply: (kind: ReplyKind, openAi?: boolean) => void;
   onChanged: () => void;
 }) {
   const { data: session } = useSession();
@@ -816,10 +828,18 @@ function MessageItem({
               {m.status}
             </Badge>
           )}
-          {canSend && <IconButton label="Reply" shortcut="R" onClick={() => onReply('reply')} icon={<Reply />} className="h-7 w-7 max-md:hidden [&>svg]:h-[15px] [&>svg]:w-[15px]" />}
+          {canSend && (
+            <>
+              <IconButton label="AI Reply" onClick={() => onReply('reply', true)} icon={<Sparkles className="text-primary-text" />} className="h-7 w-7 max-md:hidden [&>svg]:h-[15px] [&>svg]:w-[15px]" />
+              <IconButton label="Reply" shortcut="R" onClick={() => onReply('reply')} icon={<Reply />} className="h-7 w-7 max-md:hidden [&>svg]:h-[15px] [&>svg]:w-[15px]" />
+            </>
+          )}
           <Menu className="w-[230px]" trigger={({ onClick }) => <IconButton label="More" onClick={onClick} icon={<Ellipsis />} className="h-7 w-7 [&>svg]:h-[15px] [&>svg]:w-[15px]" />}>
             {canSend && (
               <>
+                <MenuItem icon={<Sparkles />} onClick={() => onReply('reply', true)}>
+                  AI Reply
+                </MenuItem>
                 <MenuItem icon={<Reply />} onClick={() => onReply('reply')} hint="R">
                   Reply
                 </MenuItem>

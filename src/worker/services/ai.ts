@@ -1,0 +1,676 @@
+// AI Reply Assistant service:
+//   - Multi-provider REST clients (Google Gemini, Anthropic Claude, OpenAI, Z.AI GLM, OpenAI-compatible)
+//   - AES-256-GCM encrypted API keys in SQLite
+//   - ThunderAI-style saved custom prompts with placeholder interpolation and auto-context fallback
+import type { Env } from '../env';
+import type { SessionUser } from '../types';
+import { all, first, run } from '../db/db';
+import { decrypt, encrypt } from '../lib/crypto';
+import { badRequest, errorMessage, forbidden, HttpError, notFound } from '../lib/errors';
+import { newId } from '../lib/ids';
+import { assertMessage } from '../auth/access';
+import {
+  AI_PROVIDER_PRESETS,
+  DEFAULT_AI_PROMPTS,
+  type AiPromptScope,
+  type AiProviderType,
+} from '../../shared/ai-presets';
+
+export interface AiProviderRow {
+  id: number;
+  name: string;
+  type: AiProviderType;
+  base_url: string;
+  model: string;
+  api_key_enc: string | null;
+  is_default: number;
+  temperature: number;
+  max_tokens: number;
+  created_by: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface AiProviderSummary {
+  id: number;
+  name: string;
+  type: AiProviderType;
+  baseUrl: string;
+  model: string;
+  hasApiKey: boolean;
+  isDefault: boolean;
+  temperature: number;
+  maxTokens: number;
+  createdAt: number;
+}
+
+export interface AiPromptRow {
+  id: number;
+  user_id: number | null;
+  name: string;
+  description: string;
+  system_prompt: string;
+  prompt_template: string;
+  scope: AiPromptScope;
+  ask_input: number;
+  input_label: string;
+  provider_id: number | null;
+  sort_order: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface AiPromptSummary {
+  id: number;
+  shared: boolean;
+  canEdit: boolean;
+  name: string;
+  description: string;
+  systemPrompt: string;
+  promptTemplate: string;
+  scope: AiPromptScope;
+  askInput: boolean;
+  inputLabel: string;
+  providerId: number | null;
+  sortOrder: number;
+  createdAt: number;
+}
+
+export interface AiProviderInput {
+  name: string;
+  type: AiProviderType;
+  baseUrl?: string;
+  model: string;
+  apiKey?: string;
+  isDefault?: boolean;
+  temperature?: number;
+  maxTokens?: number;
+}
+
+export interface AiPromptInput {
+  name: string;
+  description?: string;
+  systemPrompt?: string;
+  promptTemplate: string;
+  scope?: AiPromptScope;
+  askInput?: boolean;
+  inputLabel?: string;
+  providerId?: number | null;
+  shared?: boolean;
+  sortOrder?: number;
+}
+
+function isAdmin(user: Pick<SessionUser, 'role'>): boolean {
+  return user.role === 'owner' || user.role === 'admin';
+}
+
+function toProviderSummary(r: AiProviderRow): AiProviderSummary {
+  return {
+    id: r.id,
+    name: r.name,
+    type: r.type,
+    baseUrl: r.base_url,
+    model: r.model,
+    hasApiKey: !!r.api_key_enc,
+    isDefault: !!r.is_default,
+    temperature: r.temperature,
+    maxTokens: r.max_tokens,
+    createdAt: r.created_at,
+  };
+}
+
+function toPromptSummary(r: AiPromptRow, user: Pick<SessionUser, 'id' | 'role'>): AiPromptSummary {
+  const shared = r.user_id === null;
+  const canEdit = shared ? isAdmin(user) : r.user_id === user.id;
+  return {
+    id: r.id,
+    shared,
+    canEdit,
+    name: r.name,
+    description: r.description,
+    systemPrompt: r.system_prompt,
+    promptTemplate: r.prompt_template,
+    scope: r.scope,
+    askInput: !!r.ask_input,
+    inputLabel: r.input_label,
+    providerId: r.provider_id,
+    sortOrder: r.sort_order,
+    createdAt: r.created_at,
+  };
+}
+
+function resolveBaseUrl(type: AiProviderType, baseUrl?: string): string {
+  const trimmed = (baseUrl ?? '').trim().replace(/\/+$/, '');
+  if (trimmed) return trimmed;
+  return AI_PROVIDER_PRESETS[type].defaultBaseUrl;
+}
+
+// Strip <think>...</think> reasoning traces emitted by some GLM / DeepSeek / Qwen models.
+export function stripReasoningTags(text: string): string {
+  return text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+}
+
+function extractErrorMessage(status: number, bodyText: string): string {
+  try {
+    const parsed = JSON.parse(bodyText) as {
+      error?: { message?: string } | string;
+      message?: string;
+      detail?: string;
+    };
+    const msg =
+      (typeof parsed.error === 'string' ? parsed.error : parsed.error?.message) ||
+      parsed.message ||
+      parsed.detail;
+    if (msg) return `HTTP ${status}: ${msg}`;
+  } catch {
+    // plain text body
+  }
+  return `HTTP ${status}: ${bodyText.slice(0, 300) || 'Request failed'}`;
+}
+
+export interface AiCompletionRequest {
+  type: AiProviderType;
+  baseUrl?: string;
+  model: string;
+  apiKey?: string | null;
+  systemPrompt?: string;
+  userPrompt: string;
+  temperature?: number;
+  maxTokens?: number;
+}
+
+export async function callAiCompletion(req: AiCompletionRequest): Promise<string> {
+  const preset = AI_PROVIDER_PRESETS[req.type];
+  if (!preset) throw badRequest(`Unsupported AI provider type: ${req.type}`);
+  const model = req.model.trim();
+  if (!model) throw badRequest('Model ID is required.');
+  const baseUrl = resolveBaseUrl(req.type, req.baseUrl);
+  if (!baseUrl) throw badRequest('Base URL is required for OpenAI-compatible endpoints.');
+  const apiKey = req.apiKey?.trim() || '';
+  if (preset.apiKeyRequired && !apiKey) throw badRequest(`An API key is required for ${preset.name}.`);
+
+  const temperature = req.temperature ?? 0.4;
+  const maxTokens = req.maxTokens ?? 1024;
+  const systemPrompt = req.systemPrompt?.trim() || '';
+  const signal = AbortSignal.timeout(45_000);
+
+  let res: Response;
+  try {
+    if (req.type === 'gemini') {
+      const endpoint = baseUrl.includes(':generateContent')
+        ? baseUrl
+        : `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
+      res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify({
+          ...(systemPrompt ? { systemInstruction: { parts: [{ text: systemPrompt }] } } : {}),
+          contents: [{ role: 'user', parts: [{ text: req.userPrompt }] }],
+          generationConfig: {
+            temperature,
+            maxOutputTokens: maxTokens,
+          },
+        }),
+        signal,
+      });
+    } else if (req.type === 'anthropic') {
+      const endpoint = baseUrl.endsWith('/messages') ? baseUrl : `${baseUrl}/messages`;
+      res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: maxTokens,
+          temperature,
+          ...(systemPrompt ? { system: systemPrompt } : {}),
+          messages: [{ role: 'user', content: req.userPrompt }],
+        }),
+        signal,
+      });
+    } else {
+      // OpenAI, Z.AI (GLM), and OpenAI-Compatible (Ollama, OpenRouter, Groq, vLLM, etc.)
+      const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+      const messages: { role: 'system' | 'user'; content: string }[] = [];
+      if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
+      messages.push({ role: 'user', content: req.userPrompt });
+      res = await fetch(endpoint, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model,
+          messages,
+          temperature,
+          max_tokens: maxTokens,
+        }),
+        signal,
+      });
+    }
+  } catch (e) {
+    throw new HttpError(502, 'ai_network_error', `Could not reach ${preset.name}: ${errorMessage(e)}`);
+  }
+
+  const rawText = await res.text();
+  if (!res.ok) {
+    throw new HttpError(502, 'ai_provider_error', `${preset.name} returned ${extractErrorMessage(res.status, rawText)}`);
+  }
+
+  let data: unknown;
+  try {
+    data = JSON.parse(rawText);
+  } catch {
+    throw new HttpError(502, 'ai_invalid_response', `${preset.name} returned invalid JSON.`);
+  }
+
+  let output = '';
+  if (req.type === 'gemini') {
+    const g = data as { candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] } }[] };
+    const parts = g.candidates?.[0]?.content?.parts ?? [];
+    output = parts
+      .filter((p) => !p.thought && typeof p.text === 'string')
+      .map((p) => p.text)
+      .join('');
+  } else if (req.type === 'anthropic') {
+    const a = data as { content?: { type?: string; text?: string }[] };
+    output = (a.content ?? [])
+      .filter((b) => b.type === 'text' && typeof b.text === 'string')
+      .map((b) => b.text)
+      .join('\n');
+  } else {
+    const o = data as {
+      choices?: {
+        message?: {
+          content?: string | { type?: string; text?: string }[] | null;
+        };
+      }[];
+    };
+    const content = o.choices?.[0]?.message?.content;
+    if (typeof content === 'string') {
+      output = content;
+    } else if (Array.isArray(content)) {
+      output = content
+        .filter((p) => typeof p.text === 'string')
+        .map((p) => p.text)
+        .join('');
+    }
+  }
+
+  const cleaned = stripReasoningTags(output);
+  if (!cleaned) throw new HttpError(502, 'ai_empty_response', `${preset.name} returned an empty response.`);
+  return cleaned;
+}
+
+export async function fetchOpenAiModels(type: AiProviderType, baseUrl?: string, apiKey?: string): Promise<string[]> {
+  const url = resolveBaseUrl(type, baseUrl).replace(/\/chat\/completions$/, '');
+  if (!url) throw badRequest('Enter a Base URL first.');
+  const headers: Record<string, string> = {};
+  if (apiKey?.trim()) headers.Authorization = `Bearer ${apiKey.trim()}`;
+  const res = await fetch(`${url}/models`, { headers, signal: AbortSignal.timeout(15_000) });
+  const text = await res.text();
+  if (!res.ok) throw new HttpError(502, 'ai_models_error', `Could not list models: ${extractErrorMessage(res.status, text)}`);
+  const json = JSON.parse(text) as { data?: { id?: string }[]; models?: { id?: string; name?: string }[] };
+  const ids = (json.data ?? json.models ?? [])
+    .map((m) => (typeof m.id === 'string' ? m.id : typeof (m as { name?: string }).name === 'string' ? (m as { name: string }).name : ''))
+    .filter(Boolean);
+  return [...new Set(ids)].sort((a, b) => a.localeCompare(b));
+}
+
+// Provider CRUD ------------------------------------------------------------------------------------
+
+export async function listAiProviders(db: D1Database): Promise<AiProviderSummary[]> {
+  const rows = await all<AiProviderRow>(db, 'SELECT * FROM ai_providers ORDER BY is_default DESC, created_at ASC');
+  return rows.map(toProviderSummary);
+}
+
+export async function getAiProvider(db: D1Database, id: number): Promise<AiProviderRow> {
+  const row = await first<AiProviderRow>(db, 'SELECT * FROM ai_providers WHERE id = ?', id);
+  if (!row) throw notFound('AI provider not found.');
+  return row;
+}
+
+export async function createAiProvider(env: Env, user: Pick<SessionUser, 'id'>, input: AiProviderInput): Promise<AiProviderSummary> {
+  const preset = AI_PROVIDER_PRESETS[input.type];
+  if (!preset) throw badRequest('Unknown AI provider type.');
+  const baseUrl = resolveBaseUrl(input.type, input.baseUrl);
+  if (!baseUrl) throw badRequest('Base URL is required.');
+  if (preset.apiKeyRequired && !input.apiKey?.trim()) throw badRequest(`An API key is required for ${preset.name}.`);
+
+  const existingCount = await first<{ n: number }>(env.DB, 'SELECT COUNT(*) AS n FROM ai_providers');
+  const isDefault = input.isDefault ?? (existingCount?.n ?? 0) === 0;
+  const apiKeyEnc = input.apiKey?.trim() ? await encrypt(env, input.apiKey.trim()) : null;
+  const id = newId();
+  const now = Date.now();
+
+  const stmts: D1PreparedStatement[] = [];
+  if (isDefault) stmts.push(env.DB.prepare('UPDATE ai_providers SET is_default = 0'));
+  stmts.push(
+    env.DB.prepare(
+      `INSERT INTO ai_providers (id, name, type, base_url, model, api_key_enc, is_default, temperature, max_tokens, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind(
+      id,
+      input.name.trim() || preset.name,
+      input.type,
+      baseUrl,
+      input.model.trim(),
+      apiKeyEnc,
+      isDefault ? 1 : 0,
+      input.temperature ?? 0.4,
+      input.maxTokens ?? 1024,
+      user.id,
+      now,
+      now,
+    ),
+  );
+  await env.DB.batch(stmts);
+  return toProviderSummary(await getAiProvider(env.DB, id));
+}
+
+export async function updateAiProvider(env: Env, id: number, patch: Partial<AiProviderInput>): Promise<AiProviderSummary> {
+  const existing = await getAiProvider(env.DB, id);
+  const type = patch.type ?? existing.type;
+  const baseUrl = patch.baseUrl !== undefined ? resolveBaseUrl(type, patch.baseUrl) : existing.base_url;
+  const apiKeyEnc =
+    patch.apiKey !== undefined
+      ? patch.apiKey.trim()
+        ? await encrypt(env, patch.apiKey.trim())
+        : null
+      : existing.api_key_enc;
+  const isDefault = patch.isDefault !== undefined ? patch.isDefault : !!existing.is_default;
+  const now = Date.now();
+
+  const stmts: D1PreparedStatement[] = [];
+  if (isDefault) stmts.push(env.DB.prepare('UPDATE ai_providers SET is_default = 0 WHERE id != ?').bind(id));
+  stmts.push(
+    env.DB.prepare(
+      `UPDATE ai_providers
+          SET name = ?, type = ?, base_url = ?, model = ?, api_key_enc = ?, is_default = ?, temperature = ?, max_tokens = ?, updated_at = ?
+        WHERE id = ?`,
+    ).bind(
+      (patch.name ?? existing.name).trim(),
+      type,
+      baseUrl,
+      (patch.model ?? existing.model).trim(),
+      apiKeyEnc,
+      isDefault ? 1 : 0,
+      patch.temperature ?? existing.temperature,
+      patch.maxTokens ?? existing.max_tokens,
+      now,
+      id,
+    ),
+  );
+  await env.DB.batch(stmts);
+  return toProviderSummary(await getAiProvider(env.DB, id));
+}
+
+export async function deleteAiProvider(db: D1Database, id: number): Promise<void> {
+  const existing = await getAiProvider(db, id);
+  await run(db, 'DELETE FROM ai_providers WHERE id = ?', id);
+  if (existing.is_default) {
+    const next = await first<{ id: number }>(db, 'SELECT id FROM ai_providers ORDER BY created_at ASC LIMIT 1');
+    if (next) await run(db, 'UPDATE ai_providers SET is_default = 1 WHERE id = ?', next.id);
+  }
+}
+
+// Custom Prompts CRUD (ThunderAI-style) ------------------------------------------------------------
+
+async function ensureStarterPrompts(db: D1Database, userId: number): Promise<void> {
+  const seedKey = `ai.prompts_seeded.${userId}`;
+  const seeded = await first<{ value: string }>(db, 'SELECT value FROM settings WHERE key = ?', seedKey);
+  if (seeded) return;
+
+  const existing = await first<{ n: number }>(db, 'SELECT COUNT(*) AS n FROM ai_prompts WHERE user_id = ?', userId);
+  const now = Date.now();
+  const stmts: D1PreparedStatement[] = [
+    db.prepare('INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)').bind(seedKey, '1', now),
+  ];
+  if ((existing?.n ?? 0) === 0) {
+    DEFAULT_AI_PROMPTS.forEach((p, idx) => {
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO ai_prompts (id, user_id, name, description, system_prompt, prompt_template, scope, ask_input, input_label, provider_id, sort_order, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+          )
+          .bind(newId(), userId, p.name, p.description, p.systemPrompt, p.promptTemplate, p.scope, p.askInput ? 1 : 0, p.inputLabel, idx, now, now),
+      );
+    });
+  }
+  await db.batch(stmts);
+}
+
+export async function listAiPrompts(db: D1Database, user: Pick<SessionUser, 'id' | 'role'>): Promise<AiPromptSummary[]> {
+  await ensureStarterPrompts(db, user.id);
+  const rows = await all<AiPromptRow>(
+    db,
+    'SELECT * FROM ai_prompts WHERE user_id = ? OR user_id IS NULL ORDER BY (user_id IS NULL) ASC, sort_order ASC, id ASC',
+    user.id,
+  );
+  return rows.map((r) => toPromptSummary(r, user));
+}
+
+export async function createAiPrompt(db: D1Database, user: Pick<SessionUser, 'id' | 'role'>, input: AiPromptInput): Promise<AiPromptSummary> {
+  const shared = !!input.shared;
+  if (shared && !isAdmin(user)) throw forbidden('Only admins can create shared prompts.');
+  const id = newId();
+  const now = Date.now();
+  await run(
+    db,
+    `INSERT INTO ai_prompts (id, user_id, name, description, system_prompt, prompt_template, scope, ask_input, input_label, provider_id, sort_order, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    id,
+    shared ? null : user.id,
+    input.name.trim(),
+    (input.description ?? '').trim(),
+    (input.systemPrompt ?? '').trim(),
+    input.promptTemplate.trim(),
+    input.scope ?? 'both',
+    input.askInput ? 1 : 0,
+    (input.inputLabel ?? '').trim(),
+    input.providerId ?? null,
+    input.sortOrder ?? 100,
+    now,
+    now,
+  );
+  const row = await first<AiPromptRow>(db, 'SELECT * FROM ai_prompts WHERE id = ?', id);
+  if (!row) throw notFound('Prompt not found.');
+  return toPromptSummary(row, user);
+}
+
+export async function updateAiPrompt(
+  db: D1Database,
+  user: Pick<SessionUser, 'id' | 'role'>,
+  id: number,
+  patch: Partial<AiPromptInput>,
+): Promise<AiPromptSummary> {
+  const existing = await first<AiPromptRow>(db, 'SELECT * FROM ai_prompts WHERE id = ?', id);
+  if (!existing) throw notFound('Prompt not found.');
+  const currentlyShared = existing.user_id === null;
+  if (currentlyShared ? !isAdmin(user) : existing.user_id !== user.id) {
+    throw forbidden('You cannot edit this prompt.');
+  }
+  const nextShared = patch.shared !== undefined ? patch.shared : currentlyShared;
+  if (nextShared && !isAdmin(user)) throw forbidden('Only admins can share prompts.');
+  const now = Date.now();
+  await run(
+    db,
+    `UPDATE ai_prompts
+        SET user_id = ?, name = ?, description = ?, system_prompt = ?, prompt_template = ?,
+            scope = ?, ask_input = ?, input_label = ?, provider_id = ?, sort_order = ?, updated_at = ?
+      WHERE id = ?`,
+    nextShared ? null : (existing.user_id ?? user.id),
+    (patch.name ?? existing.name).trim(),
+    (patch.description ?? existing.description).trim(),
+    (patch.systemPrompt ?? existing.system_prompt).trim(),
+    (patch.promptTemplate ?? existing.prompt_template).trim(),
+    patch.scope ?? existing.scope,
+    patch.askInput !== undefined ? (patch.askInput ? 1 : 0) : existing.ask_input,
+    (patch.inputLabel ?? existing.input_label).trim(),
+    patch.providerId !== undefined ? patch.providerId : existing.provider_id,
+    patch.sortOrder ?? existing.sort_order,
+    now,
+    id,
+  );
+  const updated = await first<AiPromptRow>(db, 'SELECT * FROM ai_prompts WHERE id = ?', id);
+  if (!updated) throw notFound('Prompt not found.');
+  return toPromptSummary(updated, user);
+}
+
+export async function deleteAiPrompt(db: D1Database, user: Pick<SessionUser, 'id' | 'role'>, id: number): Promise<void> {
+  const existing = await first<AiPromptRow>(db, 'SELECT * FROM ai_prompts WHERE id = ?', id);
+  if (!existing) throw notFound('Prompt not found.');
+  if (existing.user_id === null ? !isAdmin(user) : existing.user_id !== user.id) {
+    throw forbidden('You cannot delete this prompt.');
+  }
+  await run(db, 'DELETE FROM ai_prompts WHERE id = ?', id);
+}
+
+// Prompt rendering + generation --------------------------------------------------------------------
+
+export interface PromptContextVars {
+  sender: string;
+  subject: string;
+  emailBody: string;
+  draft: string;
+  instructions: string;
+  myName: string;
+  myEmail: string;
+}
+
+export function renderPromptTemplate(template: string, vars: PromptContextVars): string {
+  const hasEmailPlaceholder = /\{\{\s*email_body\s*\}\}|\{%\s*mail_text_body\s*%\}/i.test(template);
+  const hasDraftPlaceholder = /\{\{\s*draft\s*\}\}|\{%\s*current_draft\s*%\}/i.test(template);
+  const hasInstructionsPlaceholder = /\{\{\s*instructions\s*\}\}|\{%\s*additional_text(?::[^%]+)?\s*%\}/i.test(template);
+
+  let rendered = template
+    .replace(/\{\{\s*sender\s*\}\}|\{%\s*author\s*%\}/gi, vars.sender || 'the sender')
+    .replace(/\{\{\s*subject\s*\}\}|\{%\s*mail_subject\s*%\}/gi, vars.subject || '(no subject)')
+    .replace(/\{\{\s*email_body\s*\}\}|\{%\s*mail_text_body\s*%\}/gi, vars.emailBody || '(no email body)')
+    .replace(/\{\{\s*draft\s*\}\}|\{%\s*current_draft\s*%\}/gi, vars.draft || '(empty draft)')
+    .replace(/\{\{\s*instructions\s*\}\}|\{%\s*additional_text(?::[^%]+)?\s*%\}/gi, vars.instructions || '(none)')
+    .replace(/\{\{\s*my_name\s*\}\}/gi, vars.myName || '')
+    .replace(/\{\{\s*my_email\s*\}\}/gi, vars.myEmail || '');
+
+  // If the user wrote a plain-English custom prompt without explicit placeholders, append the
+  // relevant email context cleanly so every custom prompt works out of the box.
+  const extras: string[] = [];
+  if (!hasInstructionsPlaceholder && vars.instructions.trim()) {
+    extras.push(`Additional instructions:\n${vars.instructions.trim()}`);
+  }
+  if (!hasEmailPlaceholder && vars.emailBody.trim()) {
+    extras.push(`Email being replied to:\nFrom: ${vars.sender}\nSubject: ${vars.subject}\n\n${vars.emailBody.trim()}`);
+  }
+  if (!hasDraftPlaceholder && vars.draft.trim()) {
+    extras.push(`Current draft:\n${vars.draft.trim()}`);
+  }
+  if (extras.length) {
+    rendered = `${rendered.trim()}\n\n---\n\n${extras.join('\n\n')}`;
+  }
+  return rendered;
+}
+
+export interface GenerateReplyInput {
+  promptId?: number | null;
+  customPrompt?: string;
+  providerId?: number | null;
+  replyToMessageId?: number | null;
+  subject?: string;
+  fromEmail?: string;
+  draftText?: string;
+  additionalInput?: string;
+}
+
+const DEFAULT_SYSTEM_PROMPT =
+  'You are an expert email writing assistant. Write clear, natural email text ready to send. Output ONLY the email body text (no Subject line, no markdown code blocks, no preamble or explanation).';
+
+export async function generateAiReply(
+  env: Env,
+  user: SessionUser,
+  input: GenerateReplyInput,
+): Promise<{ text: string; providerName: string; model: string }> {
+  let promptRow: AiPromptRow | null = null;
+  if (input.promptId) {
+    promptRow = await first<AiPromptRow>(
+      env.DB,
+      'SELECT * FROM ai_prompts WHERE id = ? AND (user_id = ? OR user_id IS NULL)',
+      input.promptId,
+      user.id,
+    );
+    if (!promptRow) throw notFound('Custom prompt not found.');
+  }
+
+  const template = promptRow?.prompt_template || input.customPrompt?.trim() || '';
+  if (!template) throw badRequest('Choose a saved prompt or enter custom instructions.');
+
+  // Resolve provider: explicit override -> prompt override -> default -> first available
+  const chosenProviderId = input.providerId ?? promptRow?.provider_id ?? null;
+  let provider: AiProviderRow | null = null;
+  if (chosenProviderId) {
+    provider = await first<AiProviderRow>(env.DB, 'SELECT * FROM ai_providers WHERE id = ?', chosenProviderId);
+  }
+  if (!provider) {
+    provider = await first<AiProviderRow>(env.DB, 'SELECT * FROM ai_providers ORDER BY is_default DESC, created_at ASC LIMIT 1');
+  }
+  if (!provider) {
+    throw new HttpError(409, 'no_ai_provider', 'No AI provider is configured yet. Add Gemini, Anthropic, OpenAI, or Z.AI GLM in Settings → AI Assistant.');
+  }
+
+  let sender = '';
+  let subject = (input.subject ?? '').trim();
+  let emailBody = '';
+
+  if (input.replyToMessageId) {
+    await assertMessage(env.DB, user, input.replyToMessageId);
+    const msg = await first<{
+      from_name: string;
+      from_addr: string;
+      subject: string;
+      text: string;
+    }>(
+      env.DB,
+      `SELECT m.from_name, m.from_addr, m.subject, COALESCE(b.text, m.snippet) AS text
+         FROM messages m
+         LEFT JOIN message_bodies b ON b.message_id = m.id
+        WHERE m.id = ?`,
+      input.replyToMessageId,
+    );
+    if (msg) {
+      sender = msg.from_name ? `${msg.from_name} <${msg.from_addr}>` : msg.from_addr;
+      if (!subject) subject = msg.subject;
+      // Cap very long email threads to keep token usage reasonable and fast.
+      emailBody = (msg.text ?? '').slice(0, 12_000);
+    }
+  }
+
+  const userPrompt = renderPromptTemplate(template, {
+    sender,
+    subject,
+    emailBody,
+    draft: (input.draftText ?? '').slice(0, 8_000),
+    instructions: (input.additionalInput ?? '').trim(),
+    myName: user.name || user.email.split('@')[0],
+    myEmail: input.fromEmail || user.email,
+  });
+
+  const apiKey = provider.api_key_enc ? await decrypt(env, provider.api_key_enc) : null;
+  const text = await callAiCompletion({
+    type: provider.type,
+    baseUrl: provider.base_url,
+    model: provider.model,
+    apiKey,
+    systemPrompt: promptRow?.system_prompt || DEFAULT_SYSTEM_PROMPT,
+    userPrompt,
+    temperature: provider.temperature,
+    maxTokens: provider.max_tokens,
+  });
+
+  return { text, providerName: provider.name, model: provider.model };
+}

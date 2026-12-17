@@ -1,5 +1,6 @@
 // End-to-end verification for OpenInbox IMAP Edition (SQLite + FTS5 + LocalBlobStore + API + Two-way Sync Queue).
 import assert from 'node:assert/strict';
+import { createServer as createHttpServer } from 'node:http';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -277,8 +278,208 @@ try {
   });
   assert.equal(janeAddImap.status, 403, 'Members must not add/edit global IMAP accounts');
 
-  // Restore admin cookies for cleanup
-  cookies = savedAdminCookies;
+  // 8. AI Reply Assistant (Gemini, Anthropic, OpenAI, Z.AI GLM, OpenAI-compatible + ThunderAI custom prompts)
+  const seenRequests = [];
+  const mockAiServer = createHttpServer((mreq, mres) => {
+    const chunks = [];
+    mreq.on('data', (c) => chunks.push(c));
+    mreq.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const parsed = raw ? JSON.parse(raw) : null;
+      seenRequests.push({ url: mreq.url, method: mreq.method, headers: mreq.headers, body: parsed });
+
+      mres.setHeader('content-type', 'application/json');
+      if (mreq.url === '/zai/models') {
+        mres.end(JSON.stringify({ data: [{ id: 'glm-4.7' }, { id: 'glm-4.7-flash' }] }));
+        return;
+      }
+      if (mreq.url === '/zai/chat/completions') {
+        assert.equal(mreq.headers.authorization, 'Bearer zai-super-secret-key');
+        const userMsg = parsed.messages.find((m) => m.role === 'user')?.content ?? '';
+        mres.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: `<think>drafting concise billing reply</think>Hi Apple Billing,\n\nThanks for the receipt! [${userMsg.includes('INV-4242') ? 'context-ok' : 'missing-context'}] [${userMsg.includes('Request PDF copy') ? 'input-ok' : 'missing-input'}]`,
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+      if (mreq.url?.startsWith('/gemini/models/gemini-2.5-flash:generateContent')) {
+        assert.equal(mreq.headers['x-goog-api-key'], 'gemini-super-secret-key');
+        mres.end(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ thought: true, text: 'internal thought' }, { text: 'Gemini reply ready!' }] } }],
+          }),
+        );
+        return;
+      }
+      if (mreq.url === '/anthropic/messages') {
+        assert.equal(mreq.headers['x-api-key'], 'anthropic-super-secret-key');
+        assert.equal(mreq.headers['anthropic-version'], '2023-06-01');
+        mres.end(JSON.stringify({ content: [{ type: 'text', text: 'Claude reply ready!' }] }));
+        return;
+      }
+      mres.statusCode = 404;
+      mres.end(JSON.stringify({ error: { message: `Unhandled mock path ${mreq.url}` } }));
+    });
+  });
+
+  await new Promise((resolve) => mockAiServer.listen(0, '127.0.0.1', resolve));
+  const aiPort = mockAiServer.address().port;
+  const mockBase = `http://127.0.0.1:${aiPort}`;
+
+  try {
+    // 8a. Presets include all 5 required provider types
+    const aiPresetsRes = await req('/api/ai/presets');
+    assert.equal(aiPresetsRes.status, 200);
+    const aiPresets = await aiPresetsRes.json();
+    const aiTypes = aiPresets.providers.map((p) => p.id);
+    for (const t of ['gemini', 'anthropic', 'openai', 'zai', 'openai_compatible']) {
+      assert.ok(aiTypes.includes(t), `Missing AI provider preset: ${t}`);
+    }
+
+    // 8b. Member cannot configure global AI providers
+    const janeAddAiProvider = await req('/api/ai/providers', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Unauthorized', type: 'zai', model: 'glm-4.7', apiKey: 'nope' }),
+    });
+    assert.equal(janeAddAiProvider.status, 403, 'Members must not create AI providers');
+
+    // Switch back to admin to configure Z.AI GLM, Gemini, and Anthropic providers
+    cookies = savedAdminCookies;
+
+    const zaiModelsRes = await req('/api/ai/providers/models', {
+      method: 'POST',
+      body: JSON.stringify({ type: 'zai', baseUrl: `${mockBase}/zai`, apiKey: 'zai-super-secret-key' }),
+    });
+    assert.equal(zaiModelsRes.status, 200);
+    const zaiModels = await zaiModelsRes.json();
+    assert.deepEqual(zaiModels.models, ['glm-4.7', 'glm-4.7-flash']);
+
+    const createAiProvider = async (payload) => {
+      const r = await req('/api/ai/providers', { method: 'POST', body: JSON.stringify(payload) });
+      assert.equal(r.status, 201, `createAiProvider failed: ${await r.clone().text()}`);
+      return r.json();
+    };
+
+    const zaiProvider = await createAiProvider({
+      name: 'Z.AI GLM',
+      type: 'zai',
+      baseUrl: `${mockBase}/zai`,
+      model: 'glm-4.7',
+      apiKey: 'zai-super-secret-key',
+      isDefault: true,
+    });
+    const geminiProvider = await createAiProvider({
+      name: 'Google Gemini',
+      type: 'gemini',
+      baseUrl: `${mockBase}/gemini`,
+      model: 'gemini-2.5-flash',
+      apiKey: 'gemini-super-secret-key',
+    });
+    const anthropicProvider = await createAiProvider({
+      name: 'Anthropic Claude',
+      type: 'anthropic',
+      baseUrl: `${mockBase}/anthropic`,
+      model: 'claude-sonnet-4-5',
+      apiKey: 'anthropic-super-secret-key',
+    });
+
+    // Verify AI API keys are encrypted at rest in SQLite
+    const dbAfterAi = readFileSync(join(tmpDir, 'openinbox.db'), 'latin1');
+    assert.ok(!dbAfterAi.includes('zai-super-secret-key'), 'Plaintext Z.AI API key must NOT be stored in SQLite');
+    assert.ok(!dbAfterAi.includes('gemini-super-secret-key'), 'Plaintext Gemini API key must NOT be stored in SQLite');
+    assert.ok(!dbAfterAi.includes('anthropic-super-secret-key'), 'Plaintext Anthropic API key must NOT be stored in SQLite');
+
+    // 8c. Starter prompts seeded on first list + create a ThunderAI-style custom prompt
+    const seededPromptsRes = await req('/api/ai/prompts');
+    assert.equal(seededPromptsRes.status, 200);
+    const seededPrompts = await seededPromptsRes.json();
+    assert.ok(seededPrompts.length >= 5, 'Default starter AI prompts should be seeded');
+
+    const customPromptRes = await req('/api/ai/prompts', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: 'Billing Follow-up',
+        description: 'Tailor a billing reply with custom placeholders',
+        promptTemplate: 'Reply to {{sender}} regarding {{subject}}.\nNote: {{instructions}}\nEmail:\n{{email_body}}',
+        scope: 'reply',
+        askInput: true,
+        inputLabel: 'Billing note',
+        shared: true,
+      }),
+    });
+    assert.equal(customPromptRes.status, 201, `createAiPrompt failed: ${await customPromptRes.clone().text()}`);
+    const customPrompt = await customPromptRes.json();
+    assert.equal(customPrompt.shared, true);
+
+    // 8d. Generate AI reply via Z.AI GLM (verifies placeholder rendering, message context, and <think> tag stripping)
+    const genZaiRes = await req('/api/ai/generate', {
+      method: 'POST',
+      body: JSON.stringify({
+        promptId: customPrompt.id,
+        replyToMessageId: imported.messageId,
+        additionalInput: 'Request PDF copy',
+      }),
+    });
+    assert.equal(genZaiRes.status, 200, `Z.AI generate failed: ${await genZaiRes.clone().text()}`);
+    const genZai = await genZaiRes.json();
+    assert.equal(genZai.providerName, 'Z.AI GLM');
+    assert.ok(!genZai.text.includes('<think>'), '<think> reasoning tags must be stripped');
+    assert.ok(genZai.text.includes('[context-ok]'), 'Original email body context must be injected');
+    assert.ok(genZai.text.includes('[input-ok]'), 'Additional instructions must be injected');
+
+    // 8e. Generate via Gemini and Anthropic overrides
+    const genGeminiRes = await req('/api/ai/generate', {
+      method: 'POST',
+      body: JSON.stringify({ providerId: geminiProvider.id, customPrompt: 'Say hello warmly' }),
+    });
+    assert.equal(genGeminiRes.status, 200, `Gemini generate failed: ${await genGeminiRes.clone().text()}`);
+    const genGemini = await genGeminiRes.json();
+    assert.equal(genGemini.text, 'Gemini reply ready!');
+
+    const genAnthropicRes = await req('/api/ai/generate', {
+      method: 'POST',
+      body: JSON.stringify({ providerId: anthropicProvider.id, customPrompt: 'Say hello concisely' }),
+    });
+    assert.equal(genAnthropicRes.status, 200, `Anthropic generate failed: ${await genAnthropicRes.clone().text()}`);
+    const genAnthropic = await genAnthropicRes.json();
+    assert.equal(genAnthropic.text, 'Claude reply ready!');
+
+    // 8f. Verify Jane (member) can see shared prompts, create her own personal prompt, and is blocked from reading admin's unassigned iCloud message via AI generate
+    cookies = new Map();
+    await req('/api/auth/session');
+    await req('/api/auth/login', { method: 'POST', body: JSON.stringify({ email: 'jane@example.com', password: 'JanePassword123!' }) });
+
+    const janePrompts = await (await req('/api/ai/prompts')).json();
+    assert.ok(janePrompts.some((p) => p.id === customPrompt.id && p.shared && !p.canEdit), 'Member should see shared prompt as read-only');
+
+    const janeOwnPromptRes = await req('/api/ai/prompts', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Jane Short Reply', promptTemplate: 'Keep it brief.' }),
+    });
+    assert.equal(janeOwnPromptRes.status, 201);
+
+    const janeUnauthorizedMsg = await req('/api/ai/generate', {
+      method: 'POST',
+      body: JSON.stringify({ customPrompt: 'Summarize', replyToMessageId: imported.messageId }),
+    });
+    assert.equal(janeUnauthorizedMsg.status, 404, 'Member must not pass another mailbox messageId into AI generate');
+
+    // Restore admin cookies & clean up providers
+    cookies = savedAdminCookies;
+    for (const p of [zaiProvider, geminiProvider, anthropicProvider]) {
+      const delP = await req(`/api/ai/providers/${p.id}`, { method: 'DELETE' });
+      assert.equal(delP.status, 200);
+    }
+  } finally {
+    await new Promise((resolve) => mockAiServer.close(resolve));
+  }
 
   // Clean up test accounts via API
   for (const acc of [icloud, yahoo, aol]) {
@@ -294,6 +495,11 @@ try {
     twoWayQueue: actions,
     localUploads: true,
     multiUserIsolation: true,
+    aiAssistant: {
+      providersTested: ['zai', 'gemini', 'anthropic'],
+      mockCalls: seenRequests.length,
+      customPromptsAndIsolation: true,
+    },
   });
 } finally {
   await srv.shutdown();
