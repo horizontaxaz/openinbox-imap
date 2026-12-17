@@ -35,7 +35,7 @@ const providerCreateSchema = z.object({
   apiKey: z.string().max(1000).optional(),
   isDefault: z.boolean().optional(),
   temperature: z.number().min(0).max(2).optional(),
-  maxTokens: z.number().int().min(64).max(16384).optional(),
+  maxTokens: z.number().int().min(64).max(32768).optional(),
 });
 
 const providerUpdateSchema = providerCreateSchema.partial();
@@ -107,7 +107,7 @@ ai.post('/providers/test', requireAdmin, async (c) => {
       apiKey,
       systemPrompt: 'Reply concisely.',
       userPrompt: 'Reply with OK.',
-      maxTokens: 512,
+      maxTokens: 4096,
       disableThinking: true,
     });
     return c.json({ ok: true, preview: reply.slice(0, 120) });

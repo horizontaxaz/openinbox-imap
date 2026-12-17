@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useRef, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, Copy, ExternalLink, Pencil, Plus, RefreshCw, Sparkles, Star, Trash2, Wand2 } from 'lucide-react';
 import { del, errorText, get, patch, post } from '../../lib/api';
@@ -55,7 +55,7 @@ function initProviderForm(editing?: AiProvider): ProviderFormState {
     apiKey: '',
     isDefault: true,
     temperature: '0.4',
-    maxTokens: '1024',
+    maxTokens: '4096',
   };
 }
 
@@ -73,12 +73,10 @@ function ProviderDialog({
   const [testing, setTesting] = useState(false);
   const [fetchingModels, setFetchingModels] = useState(false);
   const [probedModels, setProbedModels] = useState<ProbedModel[]>([]);
-  const [probeError, setProbeError] = useState<string | null>(null);
   const [manualModel, setManualModel] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const probeSeq = useRef(0);
 
   const preset = AI_PROVIDER_PRESETS[form.type];
 
@@ -92,62 +90,36 @@ function ProviderDialog({
       model: '',
     }));
     setProbedModels([]);
-    setProbeError(null);
     setManualModel(false);
     setTestResult(null);
     setError(null);
   };
 
-  const probeModels = useCallback(
-    async (opts: { silent?: boolean; type: AiProviderType; baseUrl: string; apiKey: string }) => {
-      const seq = ++probeSeq.current;
-      setProbeError(null);
-      if (!opts.silent) setError(null);
-      setFetchingModels(true);
-      try {
-        const r = await post<{ models: string[]; items?: ProbedModel[] }>('/ai/providers/models', {
-          providerId: editing && editing.type === opts.type ? editing.id : undefined,
-          type: opts.type,
-          baseUrl: opts.baseUrl.trim() || undefined,
-          apiKey: opts.apiKey.trim() || undefined,
-        });
-        if (seq !== probeSeq.current) return;
-        const items: ProbedModel[] = r.items?.length ? r.items : r.models.map((id) => ({ id }));
-        setProbedModels(items);
-        if (items.length > 0) {
-          setManualModel(false);
-          setForm((f) => (f.model.trim() ? f : { ...f, model: items[0].id }));
-        }
-        if (!opts.silent) {
-          if (items.length) toast.success(`Probed ${items.length} live models from API`);
-          else toast.info('Endpoint responded, but returned no models. You can type a model ID manually.');
-        }
-      } catch (e) {
-        if (seq !== probeSeq.current) return;
-        const msg = errorText(e);
-        setProbeError(msg);
-        if (!opts.silent) setError(msg);
-      } finally {
-        if (seq === probeSeq.current) setFetchingModels(false);
+  const onProbeModels = async () => {
+    setError(null);
+    setFetchingModels(true);
+    try {
+      const r = await post<{ models: string[]; items?: ProbedModel[] }>('/ai/providers/models', {
+        providerId: editing && editing.type === form.type ? editing.id : undefined,
+        type: form.type,
+        baseUrl: form.baseUrl.trim() || undefined,
+        apiKey: form.apiKey.trim() || undefined,
+      });
+      const items: ProbedModel[] = r.items?.length ? r.items : r.models.map((id) => ({ id }));
+      setProbedModels(items);
+      if (items.length > 0) {
+        setManualModel(false);
+        setForm((f) => (f.model.trim() ? f : { ...f, model: items[0].id }));
+        toast.success(`Probed ${items.length} live models from API`);
+      } else {
+        toast.info('Endpoint responded, but returned no models. You can type a model ID manually.');
       }
-    },
-    [editing, toast],
-  );
-
-  // Automatically probe available models from the provider API when credentials/URL are ready.
-  useEffect(() => {
-    const hasStoredKey = !!(editing?.hasApiKey && editing.type === form.type);
-    const hasEnteredKey = form.apiKey.trim().length >= 8;
-    const hasBaseUrl = !preset.baseUrlEditable || /^https?:\/\/.+/.test(form.baseUrl.trim());
-    const ready = hasBaseUrl && (preset.apiKeyRequired ? hasEnteredKey || hasStoredKey : true);
-    if (!ready) return;
-
-    const delay = hasStoredKey && !form.apiKey.trim() ? 0 : 600;
-    const timer = window.setTimeout(() => {
-      void probeModels({ silent: true, type: form.type, baseUrl: form.baseUrl, apiKey: form.apiKey });
-    }, delay);
-    return () => window.clearTimeout(timer);
-  }, [editing, form.type, form.baseUrl, form.apiKey, preset.apiKeyRequired, preset.baseUrlEditable, probeModels]);
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setFetchingModels(false);
+    }
+  };
 
   const onTest = async () => {
     setError(null);
@@ -189,7 +161,7 @@ function ProviderDialog({
         model: form.model.trim(),
         isDefault: form.isDefault,
         temperature: Number(form.temperature) || 0.4,
-        maxTokens: Number(form.maxTokens) || 1024,
+        maxTokens: Number(form.maxTokens) || 4096,
         ...(form.apiKey.trim() ? { apiKey: form.apiKey.trim() } : {}),
       };
       if (editing) {
@@ -297,9 +269,7 @@ function ProviderDialog({
               ? `Probing ${preset.name} API for live available models…`
               : probedModels.length > 0
                 ? `Loaded ${probedModels.length} live models directly from the ${preset.name} API.`
-                : probeError
-                  ? `Could not auto-probe models (${probeError}). You can type a model ID manually or retry probing.`
-                  : 'Models are probed live from the API once you enter your API key / Base URL, or you can type a model ID manually.'
+                : 'Click Probe models after entering your API key / Base URL to load live models, or type a model ID manually.'
           }
         >
           <div className="flex gap-2">
@@ -332,7 +302,7 @@ function ProviderDialog({
             <Button
               type="button"
               variant="secondary"
-              onClick={() => void probeModels({ silent: false, type: form.type, baseUrl: form.baseUrl, apiKey: form.apiKey })}
+              onClick={onProbeModels}
               loading={fetchingModels}
               title="Query the provider API for its live list of models"
             >
@@ -357,8 +327,8 @@ function ProviderDialog({
           <Field label="Temperature (0–2)">
             <Input type="number" step="0.1" min="0" max="2" value={form.temperature} onChange={(e) => setForm((f) => ({ ...f, temperature: e.target.value }))} />
           </Field>
-          <Field label="Max output tokens">
-            <Input type="number" step="64" min="64" max="16384" value={form.maxTokens} onChange={(e) => setForm((f) => ({ ...f, maxTokens: e.target.value }))} />
+          <Field label="Max output tokens" hint="Use 4096+ for thinking models (Gemini, GLM-5, GPT-5).">
+            <Input type="number" step="64" min="64" max="32768" value={form.maxTokens} onChange={(e) => setForm((f) => ({ ...f, maxTokens: e.target.value }))} />
           </Field>
           <div className="flex items-end pb-2">
             <Checkbox checked={form.isDefault} onChange={(v) => setForm((f) => ({ ...f, isDefault: v }))} label="Set as default provider" />

@@ -205,7 +205,7 @@ export async function callAiCompletion(req: AiCompletionRequest): Promise<string
   const apiKey = req.apiKey?.trim() || '';
   if (preset.apiKeyRequired && !apiKey) throw badRequest(`An API key is required for ${preset.name}.`);
 
-  const maxTokens = req.maxTokens ?? 1024;
+  const maxTokens = req.maxTokens ?? 4096;
   const systemPrompt = req.systemPrompt?.trim() || '';
 
   const doFetch = async (url: string, headers: Record<string, string>, payload: Record<string, unknown>) => {
@@ -231,13 +231,21 @@ export async function callAiCompletion(req: AiCompletionRequest): Promise<string
       ? baseUrl
       : `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
     const headers = { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey };
-    const genConfig: Record<string, unknown> = { maxOutputTokens: maxTokens };
-    if (req.temperature !== undefined) genConfig.temperature = req.temperature;
-    ({ res, rawText } = await doFetch(endpoint, headers, {
-      ...(systemPrompt ? { systemInstruction: { parts: [{ text: systemPrompt }] } } : {}),
-      contents: [{ role: 'user', parts: [{ text: req.userPrompt }] }],
-      generationConfig: genConfig,
-    }));
+    const buildPayload = (includeThinkingCap: boolean): Record<string, unknown> => {
+      const genConfig: Record<string, unknown> = { maxOutputTokens: maxTokens };
+      if (req.temperature !== undefined) genConfig.temperature = req.temperature;
+      if (includeThinkingCap) genConfig.thinkingConfig = { thinkingBudget: 128 };
+      return {
+        ...(systemPrompt ? { systemInstruction: { parts: [{ text: systemPrompt }] } } : {}),
+        contents: [{ role: 'user', parts: [{ text: req.userPrompt }] }],
+        generationConfig: genConfig,
+      };
+    };
+    const capThinking = !!req.disableThinking;
+    ({ res, rawText } = await doFetch(endpoint, headers, buildPayload(capThinking)));
+    if (res.status === 400 && capThinking && /thinking/i.test(rawText)) {
+      ({ res, rawText } = await doFetch(endpoint, headers, buildPayload(false)));
+    }
   } else if (req.type === 'anthropic') {
     const endpoint = baseUrl.endsWith('/messages') ? baseUrl : `${baseUrl}/messages`;
     const headers = {
@@ -550,7 +558,7 @@ export async function createAiProvider(env: Env, user: Pick<SessionUser, 'id'>, 
       apiKeyEnc,
       isDefault ? 1 : 0,
       input.temperature ?? 0.4,
-      input.maxTokens ?? 1024,
+      input.maxTokens ?? 4096,
       user.id,
       now,
       now,
