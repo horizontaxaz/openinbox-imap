@@ -62,6 +62,7 @@ export interface ComposeState {
   subject: string;
   html: string;
   replyToMessageId?: number | null;
+  forwardedMessageId?: number | null;
   attachments: ComposeAttachment[];
   draftId?: number;
   title?: string;
@@ -267,6 +268,7 @@ export function Composer({
       html: s.html,
       text: editor?.getText({ blockSeparator: '\n\n' }),
       replyToMessageId: s.replyToMessageId ?? null,
+      forwardedMessageId: s.forwardedMessageId ?? null,
       attachmentIds: s.attachments.filter((a) => a.attachmentId).map((a) => a.attachmentId!),
       uploadIds: s.attachments.filter((a) => a.uploadId && !a.attachmentId).map((a) => a.uploadId!),
     }),

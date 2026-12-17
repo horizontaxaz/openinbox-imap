@@ -118,7 +118,7 @@ export async function testImapAndSmtpConnection(config: ImapConnectionConfig): P
 interface OutboxRow {
   id: number;
   account_id: number;
-  action: 'read' | 'unread' | 'star' | 'unstar' | 'move' | 'delete' | 'append_sent';
+  action: 'read' | 'unread' | 'star' | 'unstar' | 'answered' | 'forwarded' | 'move' | 'delete' | 'append_sent';
   payload: string;
   attempts: number;
 }
@@ -328,6 +328,8 @@ export class ImapSyncManager {
             const flags = msg.flags ? [...msg.flags] : [];
             const isRead = flags.includes('\\Seen');
             const starred = flags.includes('\\Flagged');
+            const replied = flags.some((f) => f.toLowerCase() === '\\answered');
+            const forwarded = flags.some((f) => f.toLowerCase() === '$forwarded' || f.toLowerCase() === 'forwarded');
             const isSent = localFolder === 'sent';
             const fromEnv = msg.envelope?.from?.[0]?.address ?? '';
 
@@ -339,6 +341,8 @@ export class ImapSyncManager {
                 folderOverride: isSent ? 'archive' : localFolder,
                 markRead: isRead || isSent,
                 starred,
+                replied,
+                forwarded,
                 directionOverride: isSent ? 'out' : 'in',
                 skipSpamCheck: true,
                 imapMeta: {
@@ -357,8 +361,8 @@ export class ImapSyncManager {
         }
       }
 
-      // Reconcile recent \Seen and \Flagged flags from remote INBOX so actions taken on mobile
-      // or Apple Mail reflect back in OpenInbox.
+      // Reconcile recent \Seen, \Flagged, \Answered, and $Forwarded flags from remote INBOX so
+      // actions taken on mobile or Apple Mail reflect back in OpenInbox.
       if (localFolder === 'inbox' && maxUid > 0) {
         await this.reconcileFlags(client, account, remotePath, uidValidity);
       }
@@ -384,9 +388,9 @@ export class ImapSyncManager {
   }
 
   private async reconcileFlags(client: ImapFlow, account: ImapAccountRow, remotePath: string, uidValidity: number): Promise<void> {
-    const tracked = await all<{ message_id: number; thread_id: number; uid: number; is_read: number; starred: number }>(
+    const tracked = await all<{ message_id: number; thread_id: number; uid: number; is_read: number; is_replied: number; is_forwarded: number; starred: number }>(
       this.env.DB,
-      `SELECT im.message_id, m.thread_id, im.uid, m.is_read, t.starred
+      `SELECT im.message_id, m.thread_id, im.uid, m.is_read, m.is_replied, m.is_forwarded, t.starred
          FROM imap_messages im
          JOIN messages m ON m.id = im.message_id
          JOIN threads t ON t.id = m.thread_id
@@ -401,7 +405,8 @@ export class ImapSyncManager {
     const byUid = new Map(tracked.map((t) => [t.uid, t]));
     const uidList = tracked.map((t) => t.uid);
     const stmts: D1PreparedStatement[] = [];
-    const touchedThreads = new Set<number>();
+    const touchedReadThreads = new Set<number>();
+    const touchedStatusThreads = new Set<number>();
 
     for await (const msg of client.fetch(uidList, { uid: true, flags: true }, { uid: true })) {
       const local = byUid.get(msg.uid);
@@ -409,20 +414,42 @@ export class ImapSyncManager {
       const flags = msg.flags ? [...msg.flags] : [];
       const remoteRead = flags.includes('\\Seen') ? 1 : 0;
       const remoteStar = flags.includes('\\Flagged') ? 1 : 0;
+      const remoteReplied = flags.some((f) => f.toLowerCase() === '\\answered') ? 1 : 0;
+      const remoteForwarded = flags.some((f) => f.toLowerCase() === '$forwarded' || f.toLowerCase() === 'forwarded') ? 1 : 0;
       if (remoteRead !== local.is_read) {
         stmts.push(this.env.DB.prepare('UPDATE messages SET is_read = ? WHERE id = ?').bind(remoteRead, local.message_id));
-        touchedThreads.add(local.thread_id);
+        touchedReadThreads.add(local.thread_id);
       }
       if (remoteStar !== local.starred) {
         stmts.push(this.env.DB.prepare('UPDATE threads SET starred = ?, updated_at = ? WHERE id = ?').bind(remoteStar, Date.now(), local.thread_id));
       }
+      if (remoteReplied && !local.is_replied) {
+        stmts.push(this.env.DB.prepare('UPDATE messages SET is_replied = 1 WHERE id = ?').bind(local.message_id));
+        touchedStatusThreads.add(local.thread_id);
+      }
+      if (remoteForwarded && !local.is_forwarded) {
+        stmts.push(this.env.DB.prepare('UPDATE messages SET is_forwarded = 1 WHERE id = ?').bind(local.message_id));
+        touchedStatusThreads.add(local.thread_id);
+      }
     }
 
-    for (const threadId of touchedThreads) {
+    for (const threadId of touchedReadThreads) {
       stmts.push(
         this.env.DB.prepare(
           "UPDATE threads SET unread_count = (SELECT COUNT(*) FROM messages WHERE thread_id = ? AND is_read = 0 AND direction = 'in'), updated_at = ? WHERE id = ?",
         ).bind(threadId, Date.now(), threadId),
+      );
+    }
+
+    for (const threadId of touchedStatusThreads) {
+      stmts.push(
+        this.env.DB.prepare(
+          `UPDATE threads
+              SET has_replied = MAX(has_replied, COALESCE((SELECT MAX(is_replied) FROM messages WHERE thread_id = ?), 0)),
+                  has_forwarded = MAX(has_forwarded, COALESCE((SELECT MAX(is_forwarded) FROM messages WHERE thread_id = ?), 0)),
+                  updated_at = ?
+            WHERE id = ?`,
+        ).bind(threadId, threadId, Date.now(), threadId),
       );
     }
 
@@ -598,6 +625,11 @@ export class ImapSyncManager {
                 await client.messageFlagsAdd(String(p.uid), ['\\Flagged'], { uid: true });
               } else if (job.action === 'unstar') {
                 await client.messageFlagsRemove(String(p.uid), ['\\Flagged'], { uid: true });
+              } else if (job.action === 'answered') {
+                await client.messageFlagsAdd(String(p.uid), ['\\Answered'], { uid: true });
+              } else if (job.action === 'forwarded') {
+                // Some IMAP servers reject custom keywords like $Forwarded; ignore cleanly if unsupported.
+                await client.messageFlagsAdd(String(p.uid), ['$Forwarded'], { uid: true }).catch(() => undefined);
               } else if (job.action === 'delete') {
                 await client.messageDelete(String(p.uid), { uid: true });
               } else if (job.action === 'move' && p.targetFolder) {

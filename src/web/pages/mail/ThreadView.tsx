@@ -141,6 +141,7 @@ export function ThreadView({
       subject: kind === 'forward' ? (/^fwd?:/i.test(m.subject) ? m.subject : `Fwd: ${m.subject}`) : /^re:/i.test(m.subject) ? m.subject : `Re: ${m.subject}`,
       html: withSignature(body, mailbox.signature),
       replyToMessageId: kind === 'forward' ? null : m.id,
+      forwardedMessageId: kind === 'forward' ? m.id : null,
       attachments: kind === 'forward' ? m.attachments.filter((a) => a.stored && !a.inline).map((a) => ({ key: `att-${a.id}`, attachmentId: a.id, filename: a.filename, size: a.size })) : [],
       title: kind === 'forward' ? 'Forward' : kind === 'replyAll' ? 'Reply all' : 'Reply',
       openAi,
@@ -716,7 +717,11 @@ function MessageItem({
     return (
       <button type="button" onClick={onToggle} className={cn(section, 'flex h-[52px] w-full items-center gap-3 px-4 text-left transition-colors first:rounded-t-xl last:rounded-b-xl hover:bg-surface-2 md:px-5')}>
         <Avatar name={m.from.name} address={m.from.address} logo={m.fromLogo} size={28} />
-        <span className={cn('w-[110px] shrink-0 truncate text-[13px] md:w-[130px]', !m.isRead ? 'font-semibold' : 'font-medium')}>{isMe ? 'me' : displayName(m.from)}</span>
+        <span className={cn('flex w-[110px] shrink-0 items-center gap-1 truncate text-[13px] md:w-[130px]', !m.isRead ? 'font-semibold' : 'font-medium')}>
+          {m.isReplied && <Reply className="h-3.5 w-3.5 shrink-0 text-primary-text" aria-label="Replied" />}
+          {m.isForwarded && <Forward className="h-3.5 w-3.5 shrink-0 text-success" aria-label="Forwarded" />}
+          <span className="truncate">{isMe ? 'me' : displayName(m.from)}</span>
+        </span>
         <span className="min-w-0 flex-1 truncate text-[13px] text-faint">{m.snippet}</span>
         {m.attachments.some((a) => !a.inline) && <PaperclipIcon className="h-[13px] w-[13px] shrink-0 text-faint" />}
         <span className="flex shrink-0 items-center gap-1 text-xs text-faint tabular-nums">
@@ -793,6 +798,22 @@ function MessageItem({
           <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
             <span className="text-sm font-semibold">{m.from.name || m.from.address}</span>
             {m.from.name && <span className="truncate text-[12.5px] text-faint max-md:hidden">{m.from.address}</span>}
+            {m.isReplied && (
+              <Tooltip content="You replied to this message">
+                <span className="inline-flex h-5 items-center gap-1 rounded-full bg-primary-soft px-2 text-[11.5px] font-medium text-primary-text">
+                  <Reply className="h-3 w-3" />
+                  Replied
+                </span>
+              </Tooltip>
+            )}
+            {m.isForwarded && (
+              <Tooltip content="You forwarded this message">
+                <span className="inline-flex h-5 items-center gap-1 rounded-full bg-success-soft px-2 text-[11.5px] font-medium text-success">
+                  <Forward className="h-3 w-3" />
+                  Forwarded
+                </span>
+              </Tooltip>
+            )}
             <span onClick={(e) => e.stopPropagation()}>
               <AuthBadge m={m} />
             </span>

@@ -142,6 +142,7 @@ export const composeSchema = z.object({
   html: z.string().max(1_500_000).default(''),
   text: z.string().max(1_500_000).optional(),
   replyToMessageId: id.nullable().optional(),
+  forwardedMessageId: id.nullable().optional(),
   attachmentIds: z.array(id).max(50).optional(),
   uploadIds: z.array(z.string().max(64)).max(50).optional(),
 });

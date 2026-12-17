@@ -201,6 +201,8 @@ export interface IngestOptions {
   folderOverride?: 'inbox' | 'archive' | 'spam' | 'trash';
   markRead?: boolean;
   starred?: boolean;
+  replied?: boolean;
+  forwarded?: boolean;
   directionOverride?: 'in' | 'out';
   skipSpamCheck?: boolean;
   imapMeta?: IngestImapMeta;
@@ -312,6 +314,8 @@ export async function ingest(c: Context, bytes: Uint8Array, o: IngestOptions): P
   const folder = spamReason ? 'spam' : (actions.folder ?? o.folderOverride ?? 'inbox');
   const isRead = direction === 'out' || actions.markRead || o.markRead ? 1 : 0;
   const isStarred = actions.star || o.starred ? 1 : 0;
+  const isReplied = o.replied ? 1 : 0;
+  const isForwarded = o.forwarded ? 1 : 0;
   const thread = await findThread(env.DB, mailboxId, p);
   const threadId = thread?.id ?? newId();
   const messageId = newId();
@@ -331,21 +335,24 @@ export async function ingest(c: Context, bytes: Uint8Array, o: IngestOptions): P
 
   const stmts: D1PreparedStatement[] = [];
   if (thread) {
+    const threadReplied = direction === 'out' || isReplied ? 1 : 0;
     stmts.push(
       db
         .prepare(
           direction === 'out'
             ? `UPDATE threads SET snippet = ?, participants = ?, message_count = message_count + 1,
                  has_attachments = MAX(has_attachments, ?), starred = MAX(starred, ?),
+                 has_replied = MAX(has_replied, ?), has_forwarded = MAX(has_forwarded, ?),
                  last_message_at = MAX(last_message_at, ?), last_sent_at = MAX(COALESCE(last_sent_at, 0), ?), updated_at = ? WHERE id = ?`
             : `UPDATE threads SET folder = ?, snippet = ?, participants = ?, message_count = message_count + 1,
                  unread_count = unread_count + ?, has_attachments = MAX(has_attachments, ?), starred = MAX(starred, ?),
+                 has_replied = MAX(has_replied, ?), has_forwarded = MAX(has_forwarded, ?),
                  last_message_at = MAX(last_message_at, ?), last_inbound_at = MAX(COALESCE(last_inbound_at, 0), ?), snoozed_until = NULL, updated_at = ? WHERE id = ?`,
         )
         .bind(
           ...(direction === 'out'
-            ? [snippet, JSON.stringify(participants), hasAttachments ? 1 : 0, isStarred, sortTime, sortTime, now, threadId]
-            : [folder, snippet, JSON.stringify(participants), isRead ? 0 : 1, hasAttachments ? 1 : 0, isStarred, sortTime, sortTime, now, threadId]),
+            ? [snippet, JSON.stringify(participants), hasAttachments ? 1 : 0, isStarred, threadReplied, isForwarded, sortTime, sortTime, now, threadId]
+            : [folder, snippet, JSON.stringify(participants), isRead ? 0 : 1, hasAttachments ? 1 : 0, isStarred, isReplied, isForwarded, sortTime, sortTime, now, threadId]),
         ),
     );
   } else {
@@ -353,7 +360,8 @@ export async function ingest(c: Context, bytes: Uint8Array, o: IngestOptions): P
       db
         .prepare(
           `INSERT INTO threads (id, mailbox_id, folder, subject, subject_norm, snippet, participants, message_count, unread_count,
-             has_attachments, starred, last_message_at, last_inbound_at, last_sent_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
+             has_attachments, starred, has_replied, has_forwarded, last_message_at, last_inbound_at, last_sent_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .bind(
           threadId,
@@ -366,6 +374,8 @@ export async function ingest(c: Context, bytes: Uint8Array, o: IngestOptions): P
           isRead ? 0 : 1,
           hasAttachments ? 1 : 0,
           isStarred,
+          isReplied,
+          isForwarded,
           sortTime,
           direction === 'in' ? sortTime : null,
           direction === 'out' ? sortTime : null,
@@ -377,9 +387,9 @@ export async function ingest(c: Context, bytes: Uint8Array, o: IngestOptions): P
     db
       .prepare(
         `INSERT INTO messages (id, thread_id, mailbox_id, direction, status, message_id, in_reply_to, refs, from_addr, from_name,
-           to_addrs, cc_addrs, reply_to, delivered_to, subject, snippet, sent_at, is_read, has_attachments, size, raw_key, raw_store,
+           to_addrs, cc_addrs, reply_to, delivered_to, subject, snippet, sent_at, is_read, is_replied, is_forwarded, has_attachments, size, raw_key, raw_store,
            truncated, spf, dkim, dmarc, spam_reason, list_unsubscribe, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         messageId,
@@ -400,6 +410,8 @@ export async function ingest(c: Context, bytes: Uint8Array, o: IngestOptions): P
         snippet,
         p.date,
         isRead,
+        isReplied,
+        isForwarded,
         hasAttachments ? 1 : 0,
         bytes.byteLength,
         rawStore ? rawKey : null,
@@ -416,6 +428,13 @@ export async function ingest(c: Context, bytes: Uint8Array, o: IngestOptions): P
       .prepare('INSERT INTO message_bodies (message_id, subject, from_text, to_text, text, html, headers) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .bind(messageId, body.subject, body.fromText, body.toText, body.text, body.html, body.headers),
   );
+  if (direction === 'out' && p.inReplyTo) {
+    stmts.push(
+      db
+        .prepare("UPDATE messages SET is_replied = 1 WHERE mailbox_id = ? AND message_id = ? AND direction = 'in'")
+        .bind(mailboxId, p.inReplyTo),
+    );
+  }
   if (o.imapMeta) {
     stmts.push(
       db

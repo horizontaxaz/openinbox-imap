@@ -112,6 +112,8 @@ export interface ThreadSummary {
   draftCount: number;
   hasAttachments: boolean;
   starred: boolean;
+  hasReplied: boolean;
+  hasForwarded: boolean;
   lastMessageAt: number;
   lastSentAt: number | null;
   snoozedUntil: number | null;
@@ -143,6 +145,8 @@ export interface Message {
   snippet: string;
   sentAt: number;
   isRead: boolean;
+  isReplied: boolean;
+  isForwarded: boolean;
   text: string;
   html: string | null;
   htmlDeferred: boolean;

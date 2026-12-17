@@ -26,7 +26,7 @@ import { quotaStmt, quotaUse, remaining } from './quota';
 import { counterStmt, dailyStatStmt } from './stats';
 import { bumpState } from './mailboxes';
 import { mergeParticipants } from './inbound';
-import { decryptImapPassword, getImapAccountByMailbox, maybeEnqueueAppendSent } from './imap-accounts';
+import { decryptImapPassword, enqueueImapMessageFlag, getImapAccountByMailbox, maybeEnqueueAppendSent } from './imap-accounts';
 import { SmtpAdapter } from '../providers/smtp';
 import type { SessionUser } from '../types';
 
@@ -40,6 +40,7 @@ export interface ComposeInput {
   html: string;
   text?: string;
   replyToMessageId?: number | null;
+  forwardedMessageId?: number | null;
   attachmentIds?: number[]; // attachments already on the draft (or on a forwarded message)
   uploadIds?: string[];
 }
@@ -51,6 +52,7 @@ interface MessageRow {
   status: string;
   message_id: string | null;
   in_reply_to: string | null;
+  forwarded_message_id: number | null;
   refs: string | null;
   from_addr: string;
   from_name: string;
@@ -126,6 +128,7 @@ export async function saveDraft(env: Env, user: SessionUser, input: ComposeInput
   } else {
     id = newId();
     let inReplyTo: string | null = null;
+    let forwardedMessageId: number | null = null;
     let refs: string[];
     const ownId = newMessageId(domainOf(from.address));
     if (input.replyToMessageId) {
@@ -140,6 +143,14 @@ export async function saveDraft(env: Env, user: SessionUser, input: ComposeInput
       refs = buildReferences((parent.refs ?? '').split(' ').filter(Boolean), parent.message_id, ownId);
       stmts.push(db.prepare('UPDATE threads SET draft_count = draft_count + 1, updated_at = ? WHERE id = ?').bind(now, threadId));
     } else {
+      if (input.forwardedMessageId) {
+        const src = await first<{ id: number; mailbox_id: number }>(
+          db,
+          'SELECT id, mailbox_id FROM messages WHERE id = ?',
+          input.forwardedMessageId,
+        );
+        if (src && src.mailbox_id === input.mailboxId) forwardedMessageId = src.id;
+      }
       threadId = newId();
       refs = [ownId];
       // A new conversation lives in Archive until someone replies; Sent and Drafts are views.
@@ -154,10 +165,10 @@ export async function saveDraft(env: Env, user: SessionUser, input: ComposeInput
     stmts.push(
       db
         .prepare(
-          `INSERT INTO messages (id, thread_id, mailbox_id, direction, status, message_id, in_reply_to, refs, from_addr, from_name, to_addrs, cc_addrs, bcc_addrs,
-             subject, snippet, sent_at, is_read, sent_by, created_at) VALUES (?, ?, ?, 'out', 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+          `INSERT INTO messages (id, thread_id, mailbox_id, direction, status, message_id, in_reply_to, forwarded_message_id, refs, from_addr, from_name, to_addrs, cc_addrs, bcc_addrs,
+             subject, snippet, sent_at, is_read, sent_by, created_at) VALUES (?, ?, ?, 'out', 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
         )
-        .bind(id, threadId, input.mailboxId, ownId, inReplyTo, refs.join(' '), from.address, from.displayName, JSON.stringify(to), JSON.stringify(cc), JSON.stringify(bcc), subject, makeSnippet(text), now, user.id, now),
+        .bind(id, threadId, input.mailboxId, ownId, inReplyTo, forwardedMessageId, refs.join(' '), from.address, from.displayName, JSON.stringify(to), JSON.stringify(cc), JSON.stringify(bcc), subject, makeSnippet(text), now, user.id, now),
       db.prepare('INSERT INTO message_bodies (message_id, subject, from_text, to_text, text, html) VALUES (?, ?, ?, ?, ?, ?)').bind(id, body.subject, body.fromText, body.toText, body.text, body.html),
     );
   }
@@ -528,13 +539,53 @@ async function recordSent(
   ];
   const thread = await first<{ participants: string }>(db, 'SELECT participants FROM threads WHERE id = ?', m.thread_id);
   const participants = mergeParticipants(parseJson<Address[]>(thread?.participants, []), { name: m.from_name, address: m.from_addr });
+  const repliedParent = m.in_reply_to
+    ? await first<{ id: number; thread_id: number }>(
+        db,
+        'SELECT id, thread_id FROM messages WHERE mailbox_id = ? AND message_id = ? ORDER BY id DESC LIMIT 1',
+        m.mailbox_id,
+        m.in_reply_to,
+      )
+    : null;
+  const threadHasInbound =
+    !repliedParent &&
+    !!(await first<{ id: number }>(
+      db,
+      "SELECT id FROM messages WHERE thread_id = ? AND direction = 'in' LIMIT 1",
+      m.thread_id,
+    ));
+  const isReplyToThread = !!(repliedParent || threadHasInbound);
+
+  const forwardedSrc = m.forwarded_message_id
+    ? await first<{ id: number; thread_id: number }>(
+        db,
+        'SELECT id, thread_id FROM messages WHERE id = ? AND mailbox_id = ?',
+        m.forwarded_message_id,
+        m.mailbox_id,
+      )
+    : null;
+
   stmts.push(
     db
       .prepare(
         `UPDATE threads SET draft_count = MAX(draft_count - ?, 0), message_count = message_count + ?, last_sent_at = ?, last_message_at = MAX(last_message_at, ?),
-           participants = ?, has_attachments = MAX(has_attachments, ?), updated_at = ? WHERE id = ?`,
+           participants = ?, has_attachments = MAX(has_attachments, ?), has_replied = MAX(has_replied, ?), updated_at = ? WHERE id = ?`,
       )
-      .bind(wasDraft ? 1 : 0, wasDraft ? 1 : 0, now, now, JSON.stringify(participants), attachments.length ? 1 : 0, now, m.thread_id),
+      .bind(wasDraft ? 1 : 0, wasDraft ? 1 : 0, now, now, JSON.stringify(participants), attachments.length ? 1 : 0, isReplyToThread ? 1 : 0, now, m.thread_id),
+    ...(repliedParent
+      ? [
+          db.prepare('UPDATE messages SET is_replied = 1 WHERE id = ?').bind(repliedParent.id),
+          ...(repliedParent.thread_id !== m.thread_id
+            ? [db.prepare('UPDATE threads SET has_replied = 1, updated_at = ? WHERE id = ?').bind(now, repliedParent.thread_id)]
+            : []),
+        ]
+      : []),
+    ...(forwardedSrc
+      ? [
+          db.prepare('UPDATE messages SET is_forwarded = 1 WHERE id = ?').bind(forwardedSrc.id),
+          db.prepare('UPDATE threads SET has_forwarded = 1, updated_at = ? WHERE id = ?').bind(now, forwardedSrc.thread_id),
+        ]
+      : []),
     ...(provider ? [quotaStmt(db, provider.id, Math.max(1, recipients.length))] : []),
     dailyStatStmt(db, m.mailbox_id, 'sent'),
     counterStmt(db, 'sent', 1),
@@ -577,6 +628,8 @@ async function recordSent(
     });
   }
   await db.batch(stmts);
+  if (repliedParent) await enqueueImapMessageFlag(db, repliedParent.id, 'answered').catch(() => undefined);
+  if (forwardedSrc) await enqueueImapMessageFlag(db, forwardedSrc.id, 'forwarded').catch(() => undefined);
   if (uploadKeys.length) await (await storeFor(env, settings, 'r2'))?.delete(uploadKeys).catch(() => undefined);
   return { rawKey: rawStore ? rawKey : null, rawStore };
 }

@@ -180,12 +180,45 @@ try {
     .bind(imported.messageId, icloud.id, 'INBOX', 101, 555, '[]')
     .run();
 
-  // Check Unified Inbox lists the thread
+  // Check Unified Inbox lists the thread with reply/forward flags
   const unifiedRes = await req('/api/threads?mailbox=all&view=inbox');
   assert.equal(unifiedRes.status, 200);
   const { threads } = await unifiedRes.json();
   assert.equal(threads.length, 1);
   assert.equal(threads[0].subject, 'Your iCloud+ Storage Receipt');
+  assert.equal(threads[0].hasReplied, false);
+  assert.equal(threads[0].hasForwarded, false);
+
+  // Verify forward draft persists forwarded_message_id and thread/message flags surface through /api/threads/:id
+  const fwdDraftRes = await req('/api/drafts', {
+    method: 'POST',
+    body: JSON.stringify({
+      mailboxId: icloud.mailboxId,
+      from: 'alex@icloud.com',
+      to: [{ name: 'Colleague', address: 'colleague@example.com' }],
+      cc: [],
+      bcc: [],
+      subject: 'Fwd: Your iCloud+ Storage Receipt',
+      html: '<p>FYI</p>',
+      forwardedMessageId: imported.messageId,
+    }),
+  });
+  assert.equal(fwdDraftRes.status, 200, `Forward draft failed: ${await fwdDraftRes.clone().text()}`);
+  const fwdDraft = await fwdDraftRes.json();
+  const fwdRow = await srv.env.DB.prepare('SELECT forwarded_message_id FROM messages WHERE id = ?').bind(fwdDraft.id).first();
+  assert.equal(fwdRow.forwarded_message_id, imported.messageId, 'Forward draft should persist forwarded_message_id');
+  await req(`/api/drafts/${fwdDraft.id}`, { method: 'DELETE' });
+
+  // Verify inbound/synced reply/forward flags surface on thread list and thread detail
+  await srv.env.DB.prepare('UPDATE messages SET is_replied = 1, is_forwarded = 1 WHERE id = ?').bind(imported.messageId).run();
+  await srv.env.DB.prepare('UPDATE threads SET has_replied = 1, has_forwarded = 1 WHERE id = ?').bind(threads[0].id).run();
+  const detailRes = await req(`/api/threads/${threads[0].id}`);
+  assert.equal(detailRes.status, 200);
+  const detail = await detailRes.json();
+  assert.equal(detail.thread.hasReplied, true);
+  assert.equal(detail.thread.hasForwarded, true);
+  assert.equal(detail.messages[0].isReplied, true);
+  assert.equal(detail.messages[0].isForwarded, true);
 
   // Check SQLite FTS5 search finds "INV-4242"
   const searchRes = await req('/api/search?mailbox=all&q=INV-4242');

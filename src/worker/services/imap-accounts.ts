@@ -475,3 +475,42 @@ export async function maybeEnqueueAppendSent(db: D1Database, mailboxId: number, 
   );
   runtimeHooks?.processOutbox(account.id);
 }
+
+// Queue adding \Answered or $Forwarded IMAP flags on a single message after replying or forwarding.
+export async function enqueueImapMessageFlag(
+  db: D1Database,
+  messageId: number,
+  action: 'answered' | 'forwarded',
+): Promise<void> {
+  const row = await first<{
+    account_id: number;
+    remote_path: string;
+    uid: number;
+    uid_validity: number;
+  }>(
+    db,
+    `SELECT im.account_id, im.remote_path, im.uid, im.uid_validity
+       FROM imap_messages im
+       JOIN imap_accounts a ON a.id = im.account_id
+      WHERE im.message_id = ? AND a.sync_enabled = 1 AND a.sync_two_way = 1`,
+    messageId,
+  );
+  if (!row) return;
+  const now = Date.now();
+  await run(
+    db,
+    'INSERT INTO imap_sync_queue (id, account_id, action, payload, attempts, next_attempt_at, created_at) VALUES (?, ?, ?, ?, 0, ?, ?)',
+    newId(),
+    row.account_id,
+    action,
+    JSON.stringify({
+      messageId,
+      remotePath: row.remote_path,
+      uid: row.uid,
+      uidValidity: row.uid_validity,
+    }),
+    now,
+    now,
+  );
+  runtimeHooks?.processOutbox(row.account_id);
+}

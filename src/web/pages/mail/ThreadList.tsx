@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlarmClock, Archive, CalendarClock, Check, ChevronDown, CircleCheck, Clock, Inbox, LoaderCircle, Mail, MailOpen, Menu as MenuIcon, OctagonAlert, Paperclip, RefreshCw, Search, SearchX, SquarePen, Star, Trash2, X } from 'lucide-react';
+import { AlarmClock, Archive, CalendarClock, Check, ChevronDown, CircleCheck, Clock, Forward, Inbox, LoaderCircle, Mail, MailOpen, Menu as MenuIcon, OctagonAlert, Paperclip, RefreshCw, Reply, Search, SearchX, SquarePen, Star, Trash2, X } from 'lucide-react';
 import { listDate } from '../../lib/format';
 import { ownAddresses, participantLabel, snoozePresets, VIEW_LABELS } from '../../lib/mail';
 import { cn, storageGet, storageSet } from '../../lib/utils';
@@ -441,6 +441,15 @@ export function ThreadList({
                   </div>
                   <div className="flex min-w-0 flex-1 flex-col gap-px">
                     <div className="flex items-center gap-1.5 text-sm leading-[19px] md:text-[13px]">
+                      {(t.hasReplied || t.hasForwarded) && (
+                        <span
+                          className="inline-flex shrink-0 items-center gap-0.5"
+                          title={t.hasReplied && t.hasForwarded ? 'Replied & forwarded' : t.hasReplied ? 'Replied' : 'Forwarded'}
+                        >
+                          {t.hasReplied && <Reply className="h-[13px] w-[13px] text-primary-text" aria-label="Replied" />}
+                          {t.hasForwarded && <Forward className="h-[13px] w-[13px] text-success" aria-label="Forwarded" />}
+                        </span>
+                      )}
                       <span className={cn('min-w-0 flex-1 truncate', unread ? 'font-semibold' : 'font-medium', strong ? 'text-fg' : 'text-muted')}>
                         {t.draftCount > 0 && (
                           <>

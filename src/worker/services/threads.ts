@@ -24,6 +24,8 @@ export interface ThreadRow {
   draft_count: number;
   has_attachments: number;
   starred: number;
+  has_replied: number;
+  has_forwarded: number;
   last_message_at: number;
   last_sent_at: number | null;
   snoozed_until: number | null;
@@ -43,6 +45,8 @@ export interface ThreadSummary {
   draftCount: number;
   hasAttachments: boolean;
   starred: boolean;
+  hasReplied: boolean;
+  hasForwarded: boolean;
   lastMessageAt: number;
   lastSentAt: number | null;
   snoozedUntil: number | null;
@@ -51,7 +55,7 @@ export interface ThreadSummary {
 }
 
 const COLUMNS =
-  'id, mailbox_id, folder, subject, snippet, participants, message_count, unread_count, draft_count, has_attachments, starred, last_message_at, last_sent_at, snoozed_until, assigned_to, updated_at';
+  'id, mailbox_id, folder, subject, snippet, participants, message_count, unread_count, draft_count, has_attachments, starred, has_replied, has_forwarded, last_message_at, last_sent_at, snoozed_until, assigned_to, updated_at';
 
 function summary(r: ThreadRow, labels: number[]): ThreadSummary {
   return {
@@ -66,6 +70,8 @@ function summary(r: ThreadRow, labels: number[]): ThreadSummary {
     draftCount: r.draft_count,
     hasAttachments: !!r.has_attachments,
     starred: !!r.starred,
+    hasReplied: !!r.has_replied,
+    hasForwarded: !!r.has_forwarded,
     lastMessageAt: r.last_message_at,
     lastSentAt: r.last_sent_at,
     snoozedUntil: r.snoozed_until,
@@ -262,6 +268,8 @@ export interface MessageDetail {
   snippet: string;
   sentAt: number;
   isRead: boolean;
+  isReplied: boolean;
+  isForwarded: boolean;
   text: string;
   html: string | null;
   htmlDeferred: boolean;
@@ -294,6 +302,8 @@ interface MessageRow {
   snippet: string;
   sent_at: number;
   is_read: number;
+  is_replied: number;
+  is_forwarded: number;
   truncated: number;
   raw_key: string | null;
   spf: string | null;
@@ -313,7 +323,7 @@ export async function getThread(db: D1Database, threadId: number) {
   const messages = await all<MessageRow>(
     db,
     `SELECT id, direction, status, message_id, from_addr, from_name, to_addrs, cc_addrs, bcc_addrs, reply_to, delivered_to, subject, snippet, sent_at,
-            is_read, truncated, raw_key, spf, dkim, dmarc, spam_reason, list_unsubscribe, error, send_at
+            is_read, is_replied, is_forwarded, truncated, raw_key, spf, dkim, dmarc, spam_reason, list_unsubscribe, error, send_at
        FROM messages WHERE thread_id = ? ORDER BY CASE WHEN direction = 'in' THEN created_at ELSE sent_at END, id LIMIT 300`,
     threadId,
   );
@@ -366,6 +376,8 @@ export async function getThread(db: D1Database, threadId: number) {
       snippet: m.snippet,
       sentAt: m.sent_at,
       isRead: !!m.is_read,
+      isReplied: !!m.is_replied,
+      isForwarded: !!m.is_forwarded,
       text: b?.text ?? '',
       html: deferred.has(m.id) ? null : (b?.html ?? null),
       htmlDeferred: deferred.has(m.id),
