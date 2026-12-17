@@ -12,8 +12,7 @@ export interface AiProviderPreset {
   baseUrlEditable: boolean;
   apiKeyRequired: boolean;
   supportsModelList: boolean;
-  defaultModel: string;
-  suggestedModels: string[];
+  modelPlaceholder: string;
   docsUrl?: string;
   note: string;
 }
@@ -27,11 +26,10 @@ export const AI_PROVIDER_PRESETS: Record<AiProviderType, AiProviderPreset> = {
     defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
     baseUrlEditable: false,
     apiKeyRequired: true,
-    supportsModelList: false,
-    defaultModel: 'gemini-2.5-flash',
-    suggestedModels: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.5-flash-lite'],
+    supportsModelList: true,
+    modelPlaceholder: 'Enter API key to probe Gemini models…',
     docsUrl: 'https://aistudio.google.com/apikey',
-    note: 'Uses Google Gemini generateContent API. Create a key in Google AI Studio.',
+    note: 'Uses Google Gemini API. Paste your API key to automatically probe live available models.',
   },
   anthropic: {
     id: 'anthropic',
@@ -41,11 +39,10 @@ export const AI_PROVIDER_PRESETS: Record<AiProviderType, AiProviderPreset> = {
     defaultBaseUrl: 'https://api.anthropic.com/v1',
     baseUrlEditable: false,
     apiKeyRequired: true,
-    supportsModelList: false,
-    defaultModel: 'claude-sonnet-4-5',
-    suggestedModels: ['claude-sonnet-4-5', 'claude-haiku-4-5', 'claude-opus-4-5'],
+    supportsModelList: true,
+    modelPlaceholder: 'Enter API key to probe Claude models…',
     docsUrl: 'https://console.anthropic.com/settings/keys',
-    note: 'Uses Anthropic Messages API (v2023-06-01).',
+    note: 'Uses Anthropic Messages API (v2023-06-01). Paste your API key to automatically probe live available models.',
   },
   openai: {
     id: 'openai',
@@ -56,10 +53,9 @@ export const AI_PROVIDER_PRESETS: Record<AiProviderType, AiProviderPreset> = {
     baseUrlEditable: false,
     apiKeyRequired: true,
     supportsModelList: true,
-    defaultModel: 'gpt-4.1-mini',
-    suggestedModels: ['gpt-4.1-mini', 'gpt-4.1', 'gpt-4o-mini', 'o4-mini'],
+    modelPlaceholder: 'Enter API key to probe OpenAI models…',
     docsUrl: 'https://platform.openai.com/api-keys',
-    note: 'Uses OpenAI Chat Completions API.',
+    note: 'Uses OpenAI Chat Completions API. Paste your API key to automatically probe live available models.',
   },
   zai: {
     id: 'zai',
@@ -70,10 +66,9 @@ export const AI_PROVIDER_PRESETS: Record<AiProviderType, AiProviderPreset> = {
     baseUrlEditable: true,
     apiKeyRequired: true,
     supportsModelList: true,
-    defaultModel: 'glm-4.7',
-    suggestedModels: ['glm-4.7', 'glm-4.7-flash', 'glm-5', 'glm-4.6', 'glm-4.5-air'],
+    modelPlaceholder: 'Enter API key to probe Z.AI GLM models…',
     docsUrl: 'https://z.ai/manage-apikey/apikey-list',
-    note: 'Official Z.AI GLM endpoint (https://api.z.ai/api/paas/v4). For GLM Coding Plan, you can change Base URL to https://api.z.ai/api/coding/paas/v4.',
+    note: 'Official Z.AI GLM endpoint (https://api.z.ai/api/paas/v4). For GLM Coding Plan, change Base URL to https://api.z.ai/api/coding/paas/v4.',
   },
   openai_compatible: {
     id: 'openai_compatible',
@@ -84,8 +79,7 @@ export const AI_PROVIDER_PRESETS: Record<AiProviderType, AiProviderPreset> = {
     baseUrlEditable: true,
     apiKeyRequired: false,
     supportsModelList: true,
-    defaultModel: '',
-    suggestedModels: [],
+    modelPlaceholder: 'Enter Base URL to probe models (e.g. llama3.3)…',
     note: 'Works with Ollama (http://host.docker.internal:11434/v1), OpenRouter (https://openrouter.ai/api/v1), Groq, Together, LiteLLM, or vLLM. API key is optional for local servers.',
   },
 };

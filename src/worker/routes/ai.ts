@@ -15,7 +15,7 @@ import {
   createAiProvider,
   deleteAiPrompt,
   deleteAiProvider,
-  fetchOpenAiModels,
+  fetchProviderModels,
   generateAiReply,
   getAiProvider,
   listAiPrompts,
@@ -119,8 +119,8 @@ ai.post('/providers/models', requireAdmin, async (c) => {
     const existing = await getAiProvider(c.env.DB, input.providerId);
     if (existing.api_key_enc) apiKey = await decrypt(c.env, existing.api_key_enc);
   }
-  const models = await fetchOpenAiModels(input.type, input.baseUrl, apiKey);
-  return c.json({ models });
+  const items = await fetchProviderModels(input.type, input.baseUrl, apiKey);
+  return c.json({ models: items.map((m) => m.id), items });
 });
 
 ai.post('/providers', requireAdmin, async (c) => {

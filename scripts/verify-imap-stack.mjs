@@ -293,6 +293,32 @@ try {
         mres.end(JSON.stringify({ data: [{ id: 'glm-4.7' }, { id: 'glm-4.7-flash' }] }));
         return;
       }
+      if (mreq.url?.startsWith('/gemini/models?')) {
+        assert.equal(mreq.headers['x-goog-api-key'], 'gemini-super-secret-key');
+        mres.end(
+          JSON.stringify({
+            models: [
+              { name: 'models/text-embedding-004', displayName: 'Embedding', supportedGenerationMethods: ['embedContent'] },
+              { name: 'models/gemini-2.0-flash', displayName: 'Gemini 2.0 Flash', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', supportedGenerationMethods: ['generateContent'] },
+            ],
+          }),
+        );
+        return;
+      }
+      if (mreq.url?.startsWith('/anthropic/models')) {
+        assert.equal(mreq.headers['x-api-key'], 'anthropic-super-secret-key');
+        assert.equal(mreq.headers['anthropic-version'], '2023-06-01');
+        mres.end(
+          JSON.stringify({
+            data: [
+              { id: 'claude-sonnet-4-5-20250929', display_name: 'Claude Sonnet 4.5' },
+              { id: 'claude-haiku-4-5-20251001', display_name: 'Claude Haiku 4.5' },
+            ],
+          }),
+        );
+        return;
+      }
       if (mreq.url === '/zai/chat/completions') {
         assert.equal(mreq.headers.authorization, 'Bearer zai-super-secret-key');
         const userMsg = parsed.messages.find((m) => m.role === 'user')?.content ?? '';
@@ -350,7 +376,7 @@ try {
     });
     assert.equal(janeAddAiProvider.status, 403, 'Members must not create AI providers');
 
-    // Switch back to admin to configure Z.AI GLM, Gemini, and Anthropic providers
+    // Switch back to admin to probe live models from Z.AI, Gemini, and Anthropic APIs
     cookies = savedAdminCookies;
 
     const zaiModelsRes = await req('/api/ai/providers/models', {
@@ -360,6 +386,24 @@ try {
     assert.equal(zaiModelsRes.status, 200);
     const zaiModels = await zaiModelsRes.json();
     assert.deepEqual(zaiModels.models, ['glm-4.7', 'glm-4.7-flash']);
+
+    const geminiModelsRes = await req('/api/ai/providers/models', {
+      method: 'POST',
+      body: JSON.stringify({ type: 'gemini', baseUrl: `${mockBase}/gemini`, apiKey: 'gemini-super-secret-key' }),
+    });
+    assert.equal(geminiModelsRes.status, 200, `Gemini models probe failed: ${await geminiModelsRes.clone().text()}`);
+    const geminiModels = await geminiModelsRes.json();
+    assert.deepEqual(geminiModels.models, ['gemini-2.5-flash', 'gemini-2.0-flash'], 'Gemini probe should strip models/, filter embeddings, and order newest first');
+    assert.equal(geminiModels.items[0].label, 'Gemini 2.5 Flash');
+
+    const anthropicModelsRes = await req('/api/ai/providers/models', {
+      method: 'POST',
+      body: JSON.stringify({ type: 'anthropic', baseUrl: `${mockBase}/anthropic`, apiKey: 'anthropic-super-secret-key' }),
+    });
+    assert.equal(anthropicModelsRes.status, 200, `Anthropic models probe failed: ${await anthropicModelsRes.clone().text()}`);
+    const anthropicModels = await anthropicModelsRes.json();
+    assert.deepEqual(anthropicModels.models, ['claude-sonnet-4-5-20250929', 'claude-haiku-4-5-20251001']);
+    assert.equal(anthropicModels.items[0].label, 'Claude Sonnet 4.5');
 
     const createAiProvider = async (payload) => {
       const r = await req('/api/ai/providers', { method: 'POST', body: JSON.stringify(payload) });

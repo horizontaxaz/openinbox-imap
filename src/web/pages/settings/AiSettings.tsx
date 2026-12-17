@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Check, Copy, ExternalLink, Pencil, Plus, RefreshCw, Sparkles, Star, Trash2, Wand2 } from 'lucide-react';
 import { del, errorText, get, patch, post } from '../../lib/api';
@@ -16,6 +16,11 @@ import { Button } from '../../components/ui/button';
 import { Checkbox, Field, Input, PasswordInput, Select, Textarea } from '../../components/ui/form';
 import { Alert, Badge, Card, CardHeader, EmptyState, PageSpinner, StatusPill } from '../../components/ui/misc';
 import { ConfirmDialog, Dialog, useToast } from '../../components/ui/overlay';
+
+interface ProbedModel {
+  id: string;
+  label?: string;
+}
 
 interface ProviderFormState {
   type: AiProviderType;
@@ -46,7 +51,7 @@ function initProviderForm(editing?: AiProvider): ProviderFormState {
     type: p.id,
     name: p.name,
     baseUrl: p.defaultBaseUrl,
-    model: p.defaultModel,
+    model: '',
     apiKey: '',
     isDefault: true,
     temperature: '0.4',
@@ -67,10 +72,13 @@ function ProviderDialog({
   const [form, setForm] = useState<ProviderFormState>(() => initProviderForm(editing));
   const [testing, setTesting] = useState(false);
   const [fetchingModels, setFetchingModels] = useState(false);
-  const [fetchedModels, setFetchedModels] = useState<string[]>([]);
+  const [probedModels, setProbedModels] = useState<ProbedModel[]>([]);
+  const [probeError, setProbeError] = useState<string | null>(null);
+  const [manualModel, setManualModel] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const probeSeq = useRef(0);
 
   const preset = AI_PROVIDER_PRESETS[form.type];
 
@@ -81,40 +89,71 @@ function ProviderDialog({
       type: id,
       name: editing ? f.name : p.name,
       baseUrl: p.defaultBaseUrl,
-      model: p.defaultModel,
+      model: '',
     }));
-    setFetchedModels([]);
+    setProbedModels([]);
+    setProbeError(null);
+    setManualModel(false);
     setTestResult(null);
     setError(null);
   };
 
-  const onFetchModels = async () => {
-    setError(null);
-    setFetchingModels(true);
-    try {
-      const r = await post<{ models: string[] }>('/ai/providers/models', {
-        providerId: editing?.id,
-        type: form.type,
-        baseUrl: form.baseUrl.trim() || undefined,
-        apiKey: form.apiKey.trim() || undefined,
-      });
-      setFetchedModels(r.models);
-      if (r.models.length && !form.model.trim()) {
-        setForm((f) => ({ ...f, model: r.models[0] }));
+  const probeModels = useCallback(
+    async (opts: { silent?: boolean; type: AiProviderType; baseUrl: string; apiKey: string }) => {
+      const seq = ++probeSeq.current;
+      setProbeError(null);
+      if (!opts.silent) setError(null);
+      setFetchingModels(true);
+      try {
+        const r = await post<{ models: string[]; items?: ProbedModel[] }>('/ai/providers/models', {
+          providerId: editing && editing.type === opts.type ? editing.id : undefined,
+          type: opts.type,
+          baseUrl: opts.baseUrl.trim() || undefined,
+          apiKey: opts.apiKey.trim() || undefined,
+        });
+        if (seq !== probeSeq.current) return;
+        const items: ProbedModel[] = r.items?.length ? r.items : r.models.map((id) => ({ id }));
+        setProbedModels(items);
+        if (items.length > 0) {
+          setManualModel(false);
+          setForm((f) => (f.model.trim() ? f : { ...f, model: items[0].id }));
+        }
+        if (!opts.silent) {
+          if (items.length) toast.success(`Probed ${items.length} live models from API`);
+          else toast.info('Endpoint responded, but returned no models. You can type a model ID manually.');
+        }
+      } catch (e) {
+        if (seq !== probeSeq.current) return;
+        const msg = errorText(e);
+        setProbeError(msg);
+        if (!opts.silent) setError(msg);
+      } finally {
+        if (seq === probeSeq.current) setFetchingModels(false);
       }
-      toast.success(`Found ${r.models.length} models`);
-    } catch (e) {
-      setError(errorText(e));
-    } finally {
-      setFetchingModels(false);
-    }
-  };
+    },
+    [editing, toast],
+  );
+
+  // Automatically probe available models from the provider API when credentials/URL are ready.
+  useEffect(() => {
+    const hasStoredKey = !!(editing?.hasApiKey && editing.type === form.type);
+    const hasEnteredKey = form.apiKey.trim().length >= 8;
+    const hasBaseUrl = !preset.baseUrlEditable || /^https?:\/\/.+/.test(form.baseUrl.trim());
+    const ready = hasBaseUrl && (preset.apiKeyRequired ? hasEnteredKey || hasStoredKey : true);
+    if (!ready) return;
+
+    const delay = hasStoredKey && !form.apiKey.trim() ? 0 : 600;
+    const timer = window.setTimeout(() => {
+      void probeModels({ silent: true, type: form.type, baseUrl: form.baseUrl, apiKey: form.apiKey });
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [editing, form.type, form.baseUrl, form.apiKey, preset.apiKeyRequired, preset.baseUrlEditable, probeModels]);
 
   const onTest = async () => {
     setError(null);
     setTestResult(null);
     if (!form.model.trim()) {
-      setError('Enter a model ID first.');
+      setError('Probe or enter a model ID first.');
       return;
     }
     setTesting(true);
@@ -165,7 +204,8 @@ function ProviderDialog({
     }
   };
 
-  const modelSuggestions = [...new Set([...preset.suggestedModels, ...fetchedModels])];
+  const showSelect = probedModels.length > 0 && !manualModel;
+  const modelInProbed = probedModels.some((m) => m.id === form.model);
 
   return (
     <Dialog
@@ -247,40 +287,64 @@ function ProviderDialog({
         )}
 
         <Field
-          label="Model ID"
-          hint="Type any model ID supported by your provider, or pick from the suggestions below."
+          label="Model"
+          hint={
+            fetchingModels
+              ? `Probing ${preset.name} API for live available models…`
+              : probedModels.length > 0
+                ? `Loaded ${probedModels.length} live models directly from the ${preset.name} API.`
+                : probeError
+                  ? `Could not auto-probe models (${probeError}). You can type a model ID manually or retry probing.`
+                  : 'Models are probed live from the API once you enter your API key / Base URL, or you can type a model ID manually.'
+          }
         >
           <div className="flex gap-2">
-            <Input
-              required
-              value={form.model}
-              onChange={(e) => setForm((f) => ({ ...f, model: e.target.value }))}
-              placeholder={preset.defaultModel || 'llama3.3:latest'}
-              className="flex-1"
-            />
-            {preset.supportsModelList && (
-              <Button type="button" variant="secondary" onClick={onFetchModels} loading={fetchingModels}>
-                <RefreshCw className="h-3.5 w-3.5" /> Fetch models
-              </Button>
+            {showSelect ? (
+              <Select
+                required
+                value={form.model}
+                onChange={(e) => setForm((f) => ({ ...f, model: e.target.value }))}
+                className="flex-1"
+              >
+                {!form.model && <option value="">Select a probed model…</option>}
+                {form.model && !modelInProbed && (
+                  <option value={form.model}>{form.model} (current)</option>
+                )}
+                {probedModels.map((m) => (
+                  <option key={m.id} value={m.id}>
+                    {m.label ? `${m.label} (${m.id})` : m.id}
+                  </option>
+                ))}
+              </Select>
+            ) : (
+              <Input
+                required
+                value={form.model}
+                onChange={(e) => setForm((f) => ({ ...f, model: e.target.value }))}
+                placeholder={preset.modelPlaceholder}
+                className="flex-1"
+              />
             )}
+            <Button
+              type="button"
+              variant="secondary"
+              onClick={() => void probeModels({ silent: false, type: form.type, baseUrl: form.baseUrl, apiKey: form.apiKey })}
+              loading={fetchingModels}
+              title="Query the provider API for its live list of models"
+            >
+              <RefreshCw className="h-3.5 w-3.5" /> Probe models
+            </Button>
           </div>
-          {modelSuggestions.length > 0 && (
-            <div className="mt-2 flex flex-wrap gap-1.5">
-              {modelSuggestions.slice(0, 16).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => setForm((f) => ({ ...f, model: m }))}
-                  className={cn(
-                    'rounded-md border px-2 py-0.5 font-mono text-[11.5px] transition-colors',
-                    form.model === m
-                      ? 'border-primary bg-primary-soft text-primary-text'
-                      : 'border-border bg-surface-2 text-muted hover:text-fg',
-                  )}
-                >
-                  {m}
-                </button>
-              ))}
+          {probedModels.length > 0 && (
+            <div className="mt-1.5 flex items-center justify-between text-[11.5px] text-muted">
+              <span>{showSelect ? 'Using live API model list' : 'Manual model ID override'}</span>
+              <button
+                type="button"
+                onClick={() => setManualModel((m) => !m)}
+                className="font-medium text-primary-text hover:underline"
+              >
+                {showSelect ? 'Type custom model ID instead' : `Pick from ${probedModels.length} probed models`}
+              </button>
             </div>
           )}
         </Field>
@@ -307,7 +371,7 @@ function ProviderDialog({
           <Button type="button" variant="ghost" onClick={onClose} disabled={saving || testing}>
             Cancel
           </Button>
-          <Button type="submit" loading={saving} disabled={testing}>
+          <Button type="submit" variant="primary" loading={saving} disabled={testing}>
             <Check className="h-4 w-4" />
             {editing ? 'Save provider' : 'Add provider'}
           </Button>

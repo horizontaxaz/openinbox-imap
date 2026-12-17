@@ -308,19 +308,147 @@ export async function callAiCompletion(req: AiCompletionRequest): Promise<string
   return cleaned;
 }
 
-export async function fetchOpenAiModels(type: AiProviderType, baseUrl?: string, apiKey?: string): Promise<string[]> {
-  const url = resolveBaseUrl(type, baseUrl).replace(/\/chat\/completions$/, '');
+export interface AiModelInfo {
+  id: string;
+  label?: string;
+}
+
+const NON_CHAT_OPENAI_MODEL =
+  /(embedding|whisper|tts-|dall-e|moderation|sora|babbage|davinci|transcribe|realtime|-audio|image-|search-preview|codex-mini)/i;
+const NON_TEXT_GEMINI_MODEL = /(embedding|imagen|veo|aqa|tts|robotics|native-audio)/i;
+
+function dedupeModels(items: AiModelInfo[]): AiModelInfo[] {
+  const seen = new Set<string>();
+  const out: AiModelInfo[] = [];
+  for (const item of items) {
+    const id = item.id.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(item.label && item.label !== id ? { id, label: item.label } : { id });
+  }
+  return out;
+}
+
+export async function fetchProviderModels(type: AiProviderType, baseUrl?: string, apiKey?: string): Promise<AiModelInfo[]> {
+  const preset = AI_PROVIDER_PRESETS[type];
+  if (!preset) throw badRequest(`Unsupported AI provider type: ${type}`);
+  const url = resolveBaseUrl(type, baseUrl)
+    .replace(/\/chat\/completions$/, '')
+    .replace(/\/messages$/, '');
   if (!url) throw badRequest('Enter a Base URL first.');
+  const key = apiKey?.trim() || '';
+  if (preset.apiKeyRequired && !key) throw badRequest(`Enter an API key to probe ${preset.name} models.`);
+
+  const signal = AbortSignal.timeout(15_000);
+
+  if (type === 'gemini') {
+    const collected: { id: string; label?: string; methods?: string[] }[] = [];
+    let pageToken = '';
+    for (let page = 0; page < 3; page++) {
+      const qs = new URLSearchParams({ pageSize: '100' });
+      if (pageToken) qs.set('pageToken', pageToken);
+      let res: Response;
+      try {
+        res = await fetch(`${url}/models?${qs.toString()}`, {
+          headers: { 'x-goog-api-key': key },
+          signal,
+        });
+      } catch (e) {
+        throw new HttpError(502, 'ai_network_error', `Could not reach ${preset.name}: ${errorMessage(e)}`);
+      }
+      const text = await res.text();
+      if (!res.ok) throw new HttpError(502, 'ai_models_error', `Could not list Gemini models: ${extractErrorMessage(res.status, text)}`);
+      const json = JSON.parse(text) as {
+        models?: { name?: string; displayName?: string; supportedGenerationMethods?: string[] }[];
+        nextPageToken?: string;
+      };
+      for (const m of json.models ?? []) {
+        const rawName = typeof m.name === 'string' ? m.name : '';
+        const id = rawName.replace(/^models\//, '');
+        if (!id) continue;
+        collected.push({ id, label: m.displayName?.trim() || undefined, methods: m.supportedGenerationMethods });
+      }
+      if (!json.nextPageToken) break;
+      pageToken = json.nextPageToken;
+    }
+
+    const genCapable = collected.filter((m) => !m.methods || m.methods.includes('generateContent'));
+    const textModels = genCapable.filter((m) => !NON_TEXT_GEMINI_MODEL.test(m.id));
+    const chosen = textModels.length ? textModels : genCapable.length ? genCapable : collected;
+
+    // Put higher Gemini versions first, preferring clean aliases over dated/exp snapshots.
+    chosen.sort((a, b) => {
+      const verA = parseFloat(a.id.match(/gemini-(\d+(?:\.\d+)?)/i)?.[1] ?? '0');
+      const verB = parseFloat(b.id.match(/gemini-(\d+(?:\.\d+)?)/i)?.[1] ?? '0');
+      if (verA !== verB) return verB - verA;
+      const snapA = /-(exp|preview|00\d|\d{2}-\d{2})/i.test(a.id) ? 1 : 0;
+      const snapB = /-(exp|preview|00\d|\d{2}-\d{2})/i.test(b.id) ? 1 : 0;
+      if (snapA !== snapB) return snapA - snapB;
+      return a.id.localeCompare(b.id);
+    });
+    return dedupeModels(chosen);
+  }
+
+  if (type === 'anthropic') {
+    let res: Response;
+    try {
+      res = await fetch(`${url}/models?limit=100`, {
+        headers: {
+          'x-api-key': key,
+          'anthropic-version': '2023-06-01',
+        },
+        signal,
+      });
+    } catch (e) {
+      throw new HttpError(502, 'ai_network_error', `Could not reach ${preset.name}: ${errorMessage(e)}`);
+    }
+    const text = await res.text();
+    if (!res.ok) throw new HttpError(502, 'ai_models_error', `Could not list Anthropic models: ${extractErrorMessage(res.status, text)}`);
+    const json = JSON.parse(text) as { data?: { id?: string; display_name?: string }[] };
+    // Anthropic returns models newest-first.
+    return dedupeModels(
+      (json.data ?? [])
+        .filter((m): m is { id: string; display_name?: string } => typeof m.id === 'string' && m.id.length > 0)
+        .map((m) => ({ id: m.id, label: m.display_name?.trim() || undefined })),
+    );
+  }
+
+  // OpenAI, Z.AI (GLM), and OpenAI-Compatible endpoints
   const headers: Record<string, string> = {};
-  if (apiKey?.trim()) headers.Authorization = `Bearer ${apiKey.trim()}`;
-  const res = await fetch(`${url}/models`, { headers, signal: AbortSignal.timeout(15_000) });
+  if (key) headers.Authorization = `Bearer ${key}`;
+  let res: Response;
+  try {
+    res = await fetch(`${url}/models`, { headers, signal });
+  } catch (e) {
+    throw new HttpError(502, 'ai_network_error', `Could not reach ${preset.name}: ${errorMessage(e)}`);
+  }
   const text = await res.text();
   if (!res.ok) throw new HttpError(502, 'ai_models_error', `Could not list models: ${extractErrorMessage(res.status, text)}`);
-  const json = JSON.parse(text) as { data?: { id?: string }[]; models?: { id?: string; name?: string }[] };
-  const ids = (json.data ?? json.models ?? [])
-    .map((m) => (typeof m.id === 'string' ? m.id : typeof (m as { name?: string }).name === 'string' ? (m as { name: string }).name : ''))
-    .filter(Boolean);
-  return [...new Set(ids)].sort((a, b) => a.localeCompare(b));
+  const json = JSON.parse(text) as {
+    data?: { id?: string; name?: string; created?: number }[];
+    models?: { id?: string; name?: string; created?: number }[];
+  };
+  const raw = (json.data ?? json.models ?? [])
+    .map((m) => ({
+      id: typeof m.id === 'string' && m.id ? m.id : typeof m.name === 'string' ? m.name : '',
+      label: typeof m.name === 'string' && m.name && m.name !== m.id ? m.name : undefined,
+      created: typeof m.created === 'number' ? m.created : 0,
+    }))
+    .filter((m) => m.id);
+
+  let list = raw;
+  if (type === 'openai') {
+    const chatOnly = raw.filter((m) => !NON_CHAT_OPENAI_MODEL.test(m.id));
+    if (chatOnly.length) list = chatOnly;
+  }
+
+  if (list.some((m) => m.created > 0)) {
+    list.sort((a, b) => b.created - a.created || a.id.localeCompare(b.id));
+  } else {
+    list.sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  return dedupeModels(list);
 }
 
 // Provider CRUD ------------------------------------------------------------------------------------
