@@ -168,6 +168,21 @@ function extractErrorMessage(status: number, bodyText: string): string {
   return `HTTP ${status}: ${bodyText.slice(0, 300) || 'Request failed'}`;
 }
 
+function formatNetworkError(e: unknown): string {
+  const base = errorMessage(e);
+  const cause = e instanceof Error ? (e as Error & { cause?: unknown }).cause : undefined;
+  if (cause && typeof cause === 'object') {
+    const c = cause as { code?: string; message?: string };
+    const extra = [c.code, c.message].filter(Boolean).join(': ');
+    if (extra && !base.includes(extra)) return `${base} (${extra})`;
+  }
+  return base;
+}
+
+function isOpenAiReasoningModel(model: string): boolean {
+  return /^(o[134]($|[-._])|gpt-5($|[-._]))/i.test(model.trim());
+}
+
 export interface AiCompletionRequest {
   type: AiProviderType;
   baseUrl?: string;
@@ -177,6 +192,7 @@ export interface AiCompletionRequest {
   userPrompt: string;
   temperature?: number;
   maxTokens?: number;
+  disableThinking?: boolean;
 }
 
 export async function callAiCompletion(req: AiCompletionRequest): Promise<string> {
@@ -189,110 +205,148 @@ export async function callAiCompletion(req: AiCompletionRequest): Promise<string
   const apiKey = req.apiKey?.trim() || '';
   if (preset.apiKeyRequired && !apiKey) throw badRequest(`An API key is required for ${preset.name}.`);
 
-  const temperature = req.temperature ?? 0.4;
   const maxTokens = req.maxTokens ?? 1024;
   const systemPrompt = req.systemPrompt?.trim() || '';
-  const signal = AbortSignal.timeout(45_000);
 
-  let res: Response;
-  try {
-    if (req.type === 'gemini') {
-      const endpoint = baseUrl.includes(':generateContent')
-        ? baseUrl
-        : `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
-      res = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: JSON.stringify({
-          ...(systemPrompt ? { systemInstruction: { parts: [{ text: systemPrompt }] } } : {}),
-          contents: [{ role: 'user', parts: [{ text: req.userPrompt }] }],
-          generationConfig: {
-            temperature,
-            maxOutputTokens: maxTokens,
-          },
-        }),
-        signal,
-      });
-    } else if (req.type === 'anthropic') {
-      const endpoint = baseUrl.endsWith('/messages') ? baseUrl : `${baseUrl}/messages`;
-      res = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': apiKey,
-          'anthropic-version': '2023-06-01',
-        },
-        body: JSON.stringify({
-          model,
-          max_tokens: maxTokens,
-          temperature,
-          ...(systemPrompt ? { system: systemPrompt } : {}),
-          messages: [{ role: 'user', content: req.userPrompt }],
-        }),
-        signal,
-      });
-    } else {
-      // OpenAI, Z.AI (GLM), and OpenAI-Compatible (Ollama, OpenRouter, Groq, vLLM, etc.)
-      const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-      const messages: { role: 'system' | 'user'; content: string }[] = [];
-      if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
-      messages.push({ role: 'user', content: req.userPrompt });
-      res = await fetch(endpoint, {
+  const doFetch = async (url: string, headers: Record<string, string>, payload: Record<string, unknown>) => {
+    try {
+      const res = await fetch(url, {
         method: 'POST',
         headers,
-        body: JSON.stringify({
-          model,
-          messages,
-          temperature,
-          max_tokens: maxTokens,
-        }),
-        signal,
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(45_000),
       });
+      const rawText = await res.text();
+      return { res, rawText };
+    } catch (e) {
+      throw new HttpError(422, 'ai_network_error', `Could not reach ${preset.name}: ${formatNetworkError(e)}`);
     }
-  } catch (e) {
-    throw new HttpError(502, 'ai_network_error', `Could not reach ${preset.name}: ${errorMessage(e)}`);
+  };
+
+  let res: Response;
+  let rawText: string;
+
+  if (req.type === 'gemini') {
+    const endpoint = baseUrl.includes(':generateContent')
+      ? baseUrl
+      : `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
+    const headers = { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey };
+    const genConfig: Record<string, unknown> = { maxOutputTokens: maxTokens };
+    if (req.temperature !== undefined) genConfig.temperature = req.temperature;
+    ({ res, rawText } = await doFetch(endpoint, headers, {
+      ...(systemPrompt ? { systemInstruction: { parts: [{ text: systemPrompt }] } } : {}),
+      contents: [{ role: 'user', parts: [{ text: req.userPrompt }] }],
+      generationConfig: genConfig,
+    }));
+  } else if (req.type === 'anthropic') {
+    const endpoint = baseUrl.endsWith('/messages') ? baseUrl : `${baseUrl}/messages`;
+    const headers = {
+      'Content-Type': 'application/json',
+      'x-api-key': apiKey,
+      'anthropic-version': '2023-06-01',
+    };
+    const buildPayload = (includeTemp: boolean): Record<string, unknown> => ({
+      model,
+      max_tokens: maxTokens,
+      ...(includeTemp && req.temperature !== undefined ? { temperature: req.temperature } : {}),
+      ...(systemPrompt ? { system: systemPrompt } : {}),
+      messages: [{ role: 'user', content: req.userPrompt }],
+    });
+    ({ res, rawText } = await doFetch(endpoint, headers, buildPayload(true)));
+    // Newer Claude models (e.g. Opus 4.7+, Sonnet/Haiku 5+) reject non-default temperature with HTTP 400.
+    if (res.status === 400 && req.temperature !== undefined && /temperature/i.test(rawText)) {
+      ({ res, rawText } = await doFetch(endpoint, headers, buildPayload(false)));
+    }
+  } else {
+    // OpenAI, Z.AI (GLM), and OpenAI-Compatible (Ollama, OpenRouter, Groq, vLLM, etc.)
+    const endpoint = baseUrl.endsWith('/chat/completions') ? baseUrl : `${baseUrl}/chat/completions`;
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    const messages: { role: 'system' | 'user'; content: string }[] = [];
+    if (systemPrompt) messages.push({ role: 'system', content: systemPrompt });
+    messages.push({ role: 'user', content: req.userPrompt });
+
+    let useCompletionTokens = req.type === 'openai';
+    let includeTemp = req.temperature !== undefined && !(req.type === 'openai' && isOpenAiReasoningModel(model));
+    let includeThinkingOff = !!(req.disableThinking && req.type === 'zai' && /^glm-(4\.[5-9]|[5-9])/i.test(model));
+
+    const buildPayload = (): Record<string, unknown> => ({
+      model,
+      messages,
+      ...(includeTemp ? { temperature: req.temperature } : {}),
+      ...(useCompletionTokens ? { max_completion_tokens: maxTokens } : { max_tokens: maxTokens }),
+      ...(includeThinkingOff ? { thinking: { type: 'disabled' } } : {}),
+    });
+
+    ({ res, rawText } = await doFetch(endpoint, headers, buildPayload()));
+
+    // Automatic parameter fallback for strict models (e.g. GPT-5 / o-series via OpenAI-compatible gateways, or Z.AI thinking param).
+    if (res.status === 400) {
+      let retried = false;
+      if (!useCompletionTokens && /max_completion_tokens/i.test(rawText)) {
+        useCompletionTokens = true;
+        retried = true;
+      } else if (useCompletionTokens && /max_completion_tokens/i.test(rawText) && /unknown|unsupported|unrecognized/i.test(rawText)) {
+        useCompletionTokens = false;
+        retried = true;
+      }
+      if (includeTemp && /temperature/i.test(rawText)) {
+        includeTemp = false;
+        retried = true;
+      }
+      if (includeThinkingOff && /thinking/i.test(rawText)) {
+        includeThinkingOff = false;
+        retried = true;
+      }
+      if (retried) {
+        ({ res, rawText } = await doFetch(endpoint, headers, buildPayload()));
+      }
+    }
   }
 
-  const rawText = await res.text();
   if (!res.ok) {
-    throw new HttpError(502, 'ai_provider_error', `${preset.name} returned ${extractErrorMessage(res.status, rawText)}`);
+    throw new HttpError(422, 'ai_provider_error', `${preset.name} returned ${extractErrorMessage(res.status, rawText)}`);
   }
 
   let data: unknown;
   try {
     data = JSON.parse(rawText);
   } catch {
-    throw new HttpError(502, 'ai_invalid_response', `${preset.name} returned invalid JSON.`);
+    throw new HttpError(422, 'ai_invalid_response', `${preset.name} returned invalid JSON.`);
   }
 
   let output = '';
+  let finishHint: string;
   if (req.type === 'gemini') {
-    const g = data as { candidates?: { content?: { parts?: { text?: string; thought?: boolean }[] } }[] };
+    const g = data as {
+      candidates?: { finishReason?: string; content?: { parts?: { text?: string; thought?: boolean }[] } }[];
+      promptFeedback?: { blockReason?: string };
+    };
     const parts = g.candidates?.[0]?.content?.parts ?? [];
     output = parts
       .filter((p) => !p.thought && typeof p.text === 'string')
       .map((p) => p.text)
       .join('');
+    finishHint = g.candidates?.[0]?.finishReason || g.promptFeedback?.blockReason || '';
   } else if (req.type === 'anthropic') {
-    const a = data as { content?: { type?: string; text?: string }[] };
+    const a = data as { stop_reason?: string; content?: { type?: string; text?: string }[] };
     output = (a.content ?? [])
       .filter((b) => b.type === 'text' && typeof b.text === 'string')
       .map((b) => b.text)
       .join('\n');
+    finishHint = a.stop_reason || '';
   } else {
     const o = data as {
       choices?: {
+        finish_reason?: string;
         message?: {
           content?: string | { type?: string; text?: string }[] | null;
+          reasoning_content?: string | null;
         };
       }[];
     };
-    const content = o.choices?.[0]?.message?.content;
+    const choice = o.choices?.[0];
+    const content = choice?.message?.content;
     if (typeof content === 'string') {
       output = content;
     } else if (Array.isArray(content)) {
@@ -301,10 +355,14 @@ export async function callAiCompletion(req: AiCompletionRequest): Promise<string
         .map((p) => p.text)
         .join('');
     }
+    finishHint = choice?.finish_reason || (choice?.message?.reasoning_content ? 'reasoning_only' : '');
   }
 
   const cleaned = stripReasoningTags(output);
-  if (!cleaned) throw new HttpError(502, 'ai_empty_response', `${preset.name} returned an empty response.`);
+  if (!cleaned) {
+    const detail = finishHint ? ` (${finishHint} — try increasing Max output tokens)` : '';
+    throw new HttpError(422, 'ai_empty_response', `${preset.name} returned an empty response${detail}.`);
+  }
   return cleaned;
 }
 
@@ -354,10 +412,10 @@ export async function fetchProviderModels(type: AiProviderType, baseUrl?: string
           signal,
         });
       } catch (e) {
-        throw new HttpError(502, 'ai_network_error', `Could not reach ${preset.name}: ${errorMessage(e)}`);
+        throw new HttpError(422, 'ai_network_error', `Could not reach ${preset.name}: ${formatNetworkError(e)}`);
       }
       const text = await res.text();
-      if (!res.ok) throw new HttpError(502, 'ai_models_error', `Could not list Gemini models: ${extractErrorMessage(res.status, text)}`);
+      if (!res.ok) throw new HttpError(422, 'ai_models_error', `Could not list Gemini models: ${extractErrorMessage(res.status, text)}`);
       const json = JSON.parse(text) as {
         models?: { name?: string; displayName?: string; supportedGenerationMethods?: string[] }[];
         nextPageToken?: string;
@@ -400,10 +458,10 @@ export async function fetchProviderModels(type: AiProviderType, baseUrl?: string
         signal,
       });
     } catch (e) {
-      throw new HttpError(502, 'ai_network_error', `Could not reach ${preset.name}: ${errorMessage(e)}`);
+      throw new HttpError(422, 'ai_network_error', `Could not reach ${preset.name}: ${formatNetworkError(e)}`);
     }
     const text = await res.text();
-    if (!res.ok) throw new HttpError(502, 'ai_models_error', `Could not list Anthropic models: ${extractErrorMessage(res.status, text)}`);
+    if (!res.ok) throw new HttpError(422, 'ai_models_error', `Could not list Anthropic models: ${extractErrorMessage(res.status, text)}`);
     const json = JSON.parse(text) as { data?: { id?: string; display_name?: string }[] };
     // Anthropic returns models newest-first.
     return dedupeModels(
@@ -420,10 +478,10 @@ export async function fetchProviderModels(type: AiProviderType, baseUrl?: string
   try {
     res = await fetch(`${url}/models`, { headers, signal });
   } catch (e) {
-    throw new HttpError(502, 'ai_network_error', `Could not reach ${preset.name}: ${errorMessage(e)}`);
+    throw new HttpError(422, 'ai_network_error', `Could not reach ${preset.name}: ${formatNetworkError(e)}`);
   }
   const text = await res.text();
-  if (!res.ok) throw new HttpError(502, 'ai_models_error', `Could not list models: ${extractErrorMessage(res.status, text)}`);
+  if (!res.ok) throw new HttpError(422, 'ai_models_error', `Could not list models: ${extractErrorMessage(res.status, text)}`);
   const json = JSON.parse(text) as {
     data?: { id?: string; name?: string; created?: number }[];
     models?: { id?: string; name?: string; created?: number }[];

@@ -99,17 +99,22 @@ ai.post('/providers/test', requireAdmin, async (c) => {
     const existing = await getAiProvider(c.env.DB, input.providerId);
     if (existing.api_key_enc) apiKey = await decrypt(c.env, existing.api_key_enc);
   }
-  const reply = await callAiCompletion({
-    type: input.type,
-    baseUrl: input.baseUrl,
-    model: input.model,
-    apiKey,
-    systemPrompt: 'Reply concisely.',
-    userPrompt: 'Reply with OK.',
-    temperature: 0,
-    maxTokens: 64,
-  });
-  return c.json({ ok: true, preview: reply.slice(0, 120) });
+  try {
+    const reply = await callAiCompletion({
+      type: input.type,
+      baseUrl: input.baseUrl,
+      model: input.model,
+      apiKey,
+      systemPrompt: 'Reply concisely.',
+      userPrompt: 'Reply with OK.',
+      maxTokens: 512,
+      disableThinking: true,
+    });
+    return c.json({ ok: true, preview: reply.slice(0, 120) });
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    return c.json({ ok: false, error: message });
+  }
 });
 
 ai.post('/providers/models', requireAdmin, async (c) => {

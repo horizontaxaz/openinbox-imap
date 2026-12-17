@@ -344,9 +344,29 @@ try {
         );
         return;
       }
+      if (mreq.url === '/openai-strict/chat/completions') {
+        assert.equal(mreq.headers.authorization, 'Bearer openai-super-secret-key');
+        if ('max_tokens' in parsed) {
+          mres.statusCode = 400;
+          mres.end(JSON.stringify({ error: { message: "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead." } }));
+          return;
+        }
+        if ('temperature' in parsed) {
+          mres.statusCode = 400;
+          mres.end(JSON.stringify({ error: { message: "Unsupported value: 'temperature' does not support this value." } }));
+          return;
+        }
+        mres.end(JSON.stringify({ choices: [{ message: { content: 'OK' } }] }));
+        return;
+      }
       if (mreq.url === '/anthropic/messages') {
         assert.equal(mreq.headers['x-api-key'], 'anthropic-super-secret-key');
         assert.equal(mreq.headers['anthropic-version'], '2023-06-01');
+        if ('temperature' in parsed) {
+          mres.statusCode = 400;
+          mres.end(JSON.stringify({ error: { message: '`temperature` is deprecated for this model.' } }));
+          return;
+        }
         mres.end(JSON.stringify({ content: [{ type: 'text', text: 'Claude reply ready!' }] }));
         return;
       }
@@ -494,6 +514,34 @@ try {
     assert.equal(genAnthropicRes.status, 200, `Anthropic generate failed: ${await genAnthropicRes.clone().text()}`);
     const genAnthropic = await genAnthropicRes.json();
     assert.equal(genAnthropic.text, 'Claude reply ready!');
+
+    // Verify /api/ai/providers/test on strict OpenAI gpt-5 (requires max_completion_tokens & no temperature)
+    const testOpenAiRes = await req('/api/ai/providers/test', {
+      method: 'POST',
+      body: JSON.stringify({
+        type: 'openai',
+        baseUrl: `${mockBase}/openai-strict`,
+        model: 'gpt-5',
+        apiKey: 'openai-super-secret-key',
+      }),
+    });
+    assert.equal(testOpenAiRes.status, 200);
+    const testOpenAi = await testOpenAiRes.json();
+    assert.equal(testOpenAi.ok, true, `Strict OpenAI gpt-5 test failed: ${testOpenAi.error}`);
+
+    // Verify /api/ai/providers/test returns structured HTTP 200 { ok: false, error } on upstream errors (never 502)
+    const testFailRes = await req('/api/ai/providers/test', {
+      method: 'POST',
+      body: JSON.stringify({
+        type: 'openai_compatible',
+        baseUrl: `${mockBase}/nonexistent`,
+        model: 'bad-model',
+      }),
+    });
+    assert.equal(testFailRes.status, 200, 'Provider test failure should return HTTP 200 with structured error so proxies never mask it as 502');
+    const testFail = await testFailRes.json();
+    assert.equal(testFail.ok, false);
+    assert.ok(testFail.error && testFail.error.includes('404'), `Expected detailed error message, got: ${testFail.error}`);
 
     // 8f. Verify Jane (member) can see shared prompts, create her own personal prompt, and is blocked from reading admin's unassigned iCloud message via AI generate
     cookies = new Map();

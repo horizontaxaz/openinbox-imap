@@ -158,14 +158,18 @@ function ProviderDialog({
     }
     setTesting(true);
     try {
-      const r = await post<{ ok: boolean; preview: string }>('/ai/providers/test', {
+      const r = await post<{ ok: boolean; preview?: string; error?: string }>('/ai/providers/test', {
         providerId: editing?.id,
         type: form.type,
         baseUrl: form.baseUrl.trim() || undefined,
         model: form.model.trim(),
         apiKey: form.apiKey.trim() || undefined,
       });
-      setTestResult({ ok: true, text: `Connected! Model replied: "${r.preview}"` });
+      if (r.ok) {
+        setTestResult({ ok: true, text: `Connected! Model replied: "${r.preview ?? 'OK'}"` });
+      } else {
+        setTestResult({ ok: false, text: r.error || 'Connection test failed.' });
+      }
     } catch (e) {
       setTestResult({ ok: false, text: errorText(e) });
     } finally {
