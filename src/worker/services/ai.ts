@@ -214,7 +214,7 @@ export async function callAiCompletion(req: AiCompletionRequest): Promise<string
         method: 'POST',
         headers,
         body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(45_000),
+        signal: AbortSignal.timeout(120_000),
       });
       const rawText = await res.text();
       return { res, rawText };
@@ -231,20 +231,34 @@ export async function callAiCompletion(req: AiCompletionRequest): Promise<string
       ? baseUrl
       : `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`;
     const headers = { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey };
-    const buildPayload = (includeThinkingCap: boolean): Record<string, unknown> => {
+    const isGemini3Plus = /^gemini-([3-9]|\d{2,})/i.test(model);
+    const isGemini25 = /^gemini-2\.5/i.test(model);
+
+    // Gemini 3+/4+ (e.g. gemini-4-hydrogen, gemini-3.1-pro) default to HIGH thinking and can loop
+    // when temperature is lowered below 1.0. Use LOW thinkingLevel for fast email replies and omit
+    // low temperature overrides; Gemini 2.5 uses thinkingBudget instead.
+    const defaultThinkingConfig: Record<string, unknown> | null = isGemini3Plus
+      ? { thinkingLevel: 'LOW' }
+      : req.disableThinking
+        ? { thinkingBudget: 128 }
+        : isGemini25 && maxTokens <= 2048
+          ? { thinkingBudget: Math.max(128, Math.min(512, Math.floor(maxTokens / 2))) }
+          : null;
+
+    const buildPayload = (thinkingConfig: Record<string, unknown> | null): Record<string, unknown> => {
       const genConfig: Record<string, unknown> = { maxOutputTokens: maxTokens };
-      if (req.temperature !== undefined) genConfig.temperature = req.temperature;
-      if (includeThinkingCap) genConfig.thinkingConfig = { thinkingBudget: 128 };
+      if (req.temperature !== undefined && !isGemini3Plus) genConfig.temperature = req.temperature;
+      if (thinkingConfig) genConfig.thinkingConfig = thinkingConfig;
       return {
         ...(systemPrompt ? { systemInstruction: { parts: [{ text: systemPrompt }] } } : {}),
         contents: [{ role: 'user', parts: [{ text: req.userPrompt }] }],
         generationConfig: genConfig,
       };
     };
-    const capThinking = !!req.disableThinking;
-    ({ res, rawText } = await doFetch(endpoint, headers, buildPayload(capThinking)));
-    if (res.status === 400 && capThinking && /thinking/i.test(rawText)) {
-      ({ res, rawText } = await doFetch(endpoint, headers, buildPayload(false)));
+
+    ({ res, rawText } = await doFetch(endpoint, headers, buildPayload(defaultThinkingConfig)));
+    if (res.status === 400 && defaultThinkingConfig && /thinking/i.test(rawText)) {
+      ({ res, rawText } = await doFetch(endpoint, headers, buildPayload(null)));
     }
   } else if (req.type === 'anthropic') {
     const endpoint = baseUrl.endsWith('/messages') ? baseUrl : `${baseUrl}/messages`;
